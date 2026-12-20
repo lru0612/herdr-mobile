@@ -4,6 +4,14 @@
 
 **这是个人服务器的远程控制界面。** 配对设备能查看会话、输入终端命令，权限相当于运行服务的系统用户。每位使用者应在自己的 Linux 账号下独立部署。不要共享实例、把后端直接暴露到公网或将配对码发给别人。
 
+## 先选安装方式
+
+[Herdr 安装、SSH 连接、项目配置和自检](docs/herdr-setup.md) · [可选：自定义桌面侧边栏](desktop/README.md)
+
+- **只使用手机终端**：Linux 服务器安装官方 [herdr-core](https://github.com/herdrdev/herdr-core) 即可提供终端能力。`hc` 是它的命令行入口，不是另一个依赖。不需要安装 `herdr` TUI 或桌面插件。
+- **还要同步空间、在手机新建或恢复对话**：在电脑安装官方 [Herdr Desktop（herdr-app）](https://github.com/herdrdev/herdr-app)，连接同一台服务器并创建项目空间，再配置手机项目清单。原版桌面不会自动生成这份清单。
+- **还要在电脑侧边栏同步会话文件夹和排序**：这是自定义 `pi-projects` 功能，非官方默认功能。本仓库只含适配代码，不附完整侧边栏。常规安装不需要它。
+
 ## 前提
 
 | 依赖 | 用途 |
@@ -24,7 +32,7 @@
 ```sh
 node --version
 hc --version
-hc ls --json >/dev/null
+node bin/check-herdr.mjs
 npm ci
 npm --prefix web ci
 npm run build
@@ -40,22 +48,22 @@ npm start
 
 ## 让项目显示在手机上
 
-项目列表不自动扫描整个主目录。如果已有桌面同步，不要手动替换列表。新用户可以在**首次使用、尚无组织数据**时，创建一个最小的本机项目清单。将示例路径换成已有的项目目录，路径要与 Herdr 空间和会话工作目录一致。
+项目列表不自动扫描整个主目录。如果已有桌面同步，不要手动替换列表。先执行 `node bin/check-herdr.mjs`。仅当输出 `source=none` 时，才用下面的命令创建清单。把路径改成已有项目**在服务器上的目录**。第二个参数为桌面上的 Herdr 机器名（示例 `box`），仅用本机时传空字符串 `""`。
 
 ```sh
-node --input-type=module - "$HOME/projects/demo" <<'JS'
+node --input-type=module - "$HOME/projects/demo" box <<'JS'
 import fs from 'node:fs';
 import path from 'node:path';
 import { STATE_DIR } from './server/config.ts';
 const dir = fs.realpathSync(process.argv[2]);
 if (!fs.statSync(dir).isDirectory()) throw new Error('Expected a project directory');
-const projects = [{ key: `:${dir}`, path: dir, name: path.basename(dir) }];
+const projects = [{ key: `${process.argv[3] ?? ''}:${dir}`, path: dir, name: path.basename(dir) }];
 fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
 fs.writeFileSync(path.join(STATE_DIR, 'org.json'), JSON.stringify({ version: 1, projects }), { flag: 'wx', mode: 0o600 });
 JS
 ```
 
-示例不会覆盖已有文件。服务优先读取 herdr-core 的 `pi.org` 文档；不存在时才读取 `org.json`，首次整理会初始化共享文档。连接已有桌面 mod 的机器需要沿用原项目 key。双向同步见 [桌面接入说明](desktop/README.md)。
+示例不会覆盖已有文件。再次运行 `node bin/check-herdr.mjs "$HOME/projects/demo"`。`project=true` 表示项目已登记，`space=true` 表示桌面空间目录也匹配。服务优先读取 herdr-core 的 `pi.org` 文档；不存在时才读取 `org.json`，首次整理会初始化共享文档。连接已有桌面 mod 的机器需要沿用原项目 key。双向同步见 [桌面接入说明](desktop/README.md)。
 
 ## 手机访问和部署
 
