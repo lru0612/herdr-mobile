@@ -476,7 +476,9 @@ pre.out.tail { padding: 0 10px 6px; max-height: 6em; }
 .question-body input:not([type=text]) { width: 18px; height: 18px; margin-top: 2px; }
 .question-body label:has(:checked) { border-color: var(--accent); background: var(--active); }
 .question-body input[type=text] { width: 100%; min-height: 44px; margin-top: 6px; border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; }
-.question-panel > .btn { flex: none; min-height: 44px; margin-top: 5px; }
+.question-actions { display: flex; flex: none; gap: 8px; margin-top: 5px; }
+.question-actions .btn { min-height: 44px; }
+.question-actions .primary { flex: 1; }
 .question-record { background: var(--surface); border: 1px solid var(--line); border-radius: 9px; padding: 0 10px; font: 14px/1.6 var(--ui); }
 .question-record .question-head { min-height: 40px; }
 .question-record details { border-top: 1px dashed var(--line); }

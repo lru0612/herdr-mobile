@@ -16,7 +16,7 @@ export function questionsOf(value: unknown): AgyQuestion[] | undefined {
 
 // AGY wraps CJK text mid-word. Compare all non-whitespace characters, never a prefix.
 const compact = (s: string) => s.replace(/\s+/gu, "");
-export function questionMenu(screen: string, questions: AgyQuestion[]) {
+export function questionMenu(screen: string, questions: AgyQuestion[], draft = "") {
   const lines = screen.split("\n").map((l) => l.trimEnd());
   const head = lines.findLastIndex((l) => l === "Question");
   if (head < 0 || !/^─{20,}$/.test(lines[head + 1])) return null;
@@ -31,6 +31,7 @@ export function questionMenu(screen: string, questions: AgyQuestion[]) {
   const submit = submitAll ? "Submit All" : "Submit";
   const writing = footer === `  enter ${submit} · esc Back`;
   const rows = body.slice(1, -2);
+  if (writing && draft && rows.pop() !== `  ${draft}`) return null;
   if (writing && rows.pop() !== "  Your answer:") return null; // Never append to a desktop draft.
   const options: string[] = [], checked: number[] = [];
   let cursor = -1, question = title[3];
@@ -53,14 +54,21 @@ export function questionMenu(screen: string, questions: AgyQuestion[]) {
       options.push(m[3].slice(4));
     } else options.push(m[3]);
   }
-  if (cursor < 0 || compact(question) !== compact(q.question) || options.pop() !== "Write-in..." ||
-    options.length !== q.options.length || options.some((o, i) => compact(o) !== compact(q.options[i])) ||
-    (writing && cursor !== options.length)) return null;
+  const last = options.pop();
+  const custom = last?.startsWith("✓ ") ? last.slice(2) : undefined;
+  if (cursor < 0 || compact(question) !== compact(q.question) || (last !== "Write-in..." && !custom) ||
+    options.length !== q.options.length || (writing && cursor !== options.length)) return null;
+  for (const [i, label] of options.entries()) {
+    if (compact(label) === compact(q.options[i])) continue;
+    if (q.is_multi_select || !label.startsWith("✓ ") || compact(label.slice(2)) !== compact(q.options[i])) return null;
+    checked.push(i);
+  }
+  if (!q.is_multi_select && checked.length + Number(!!custom) > 1) return null;
   const action = cursor === options.length ? "Write-in" : q.is_multi_select || submitAll ? submit : "Select";
   const controls = ["↑/↓ Navigate", index > 0 && "← Back", index + 1 < questions.length && "→ Next",
     q.is_multi_select && "space Toggle", `enter ${action}`, "esc Skip"];
   if (!writing && footer !== `  ${controls.filter(Boolean).join(" · ")}`) return null;
-  return { index, cursor, checked, writing };
+  return { index, cursor, checked, writing, custom };
 }
 
 export function readAnswer(q: AgyQuestion, selected: unknown, text: unknown) {
@@ -87,12 +95,14 @@ export function planAnswer(q: AgyQuestion, menu: Menu, reply: { selected: unknow
   if (q.is_multi_select) q.options.forEach((_, i) => {
     if (menu.checked.includes(i) !== selected.includes(i)) { move(i); keys.push("space"); }
   });
-  if (text) move(q.options.length);
+  const writeIn = !!text || !!(menu.custom && q.is_multi_select);
+  if (writeIn) move(q.options.length);
   else if (!q.is_multi_select || cursor === q.options.length) move(selected[0]);
 
   const values = q.options.filter((_, i) => selected.includes(i));
   if (text) values.push(text);
+  const expectedChecks = q.is_multi_select ? selected : menu.checked;
   const matches = (m: Menu | null, writing = false) => m?.index === menu.index && m.writing === writing && m.cursor === cursor &&
-    (!q.is_multi_select || (m.checked.length === selected.length && m.checked.every((i) => selected.includes(i))));
-  return { keys, text, matches, expected: `A${menu.index + 1}: ${values.join(", ")}` };
+    m.custom === menu.custom && m.checked.length === expectedChecks.length && m.checked.every((i) => expectedChecks.includes(i));
+  return { keys, text, writeIn, matches, expected: `A${menu.index + 1}: ${values.join(", ")}` };
 }

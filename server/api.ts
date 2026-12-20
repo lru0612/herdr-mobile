@@ -402,8 +402,13 @@ export class Api {
     r.post("/api/sessions/:id/question", async ({ req, res, params }) => {
       this.device(req);
       const body = await readJson(req, 8192);
-      if (typeof body?.token !== "string" || !Array.isArray(body.selected)) throw new HttpError(400, "BAD_ANSWER", "缺少题目或答案");
-      sendJson(res, 200, await svc.agyQuestion(sid(params), { token: body.token, selected: body.selected, text: body.text ?? "" }));
+      if (typeof body?.token !== "string") throw new HttpError(400, "BAD_ANSWER", "缺少题目");
+      const previous = body.action === "previous";
+      if (previous ? body.selected !== undefined || body.text !== undefined : body.action !== undefined || !Array.isArray(body.selected)) {
+        throw new HttpError(400, "BAD_ANSWER", "无效的答题操作");
+      }
+      sendJson(res, 200, await svc.agyQuestion(sid(params), previous ? { token: body.token, previous: true } :
+        { token: body.token, selected: body.selected, text: body.text ?? "" }));
     });
     r.post("/api/sessions/:id/send", async ({ req, res, params }) => {
       this.device(req);

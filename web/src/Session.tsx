@@ -551,6 +551,7 @@ const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge,
       save();
     };
   }, [key]);
+  const [agyReceipt, setAgyReceipt] = useState<{ id: string; title: string } | null>(null);
   const [mode, setMode] = useState<"steer" | "followUp">("followUp");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -566,7 +567,8 @@ const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge,
   const pending = useRef<{ id: string; text: string; photos: Photo[] } | null>(null);
   const unavailable = imageInput === false ? "当前模型不支持图片，请切换到支持图片的模型。" : "当前会话未启用图片。请在桌面 pi 空闲时手动执行 /reload，或重新打开会话。";
   const canSend = !starting && !busy && !preparing && Boolean(text.trim() || photos.length);
-  const prompt = starting ? "可以先写消息…" : !running ? "发消息…" : !bridge ? "通过终端发送…" : mode === "followUp" ? "排队发送…" : "插入消息…";
+  const modes = bridge || agy;
+  const prompt = starting ? "可以先写消息…" : !running ? "发消息…" : !modes ? "通过终端发送…" : mode === "followUp" ? "排队发送…" : "插入消息…";
 
   async function attach(files: File[]) {
     if (!files.length || busy || preparing) return;
@@ -610,11 +612,13 @@ const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge,
     setErr(null);
     try {
       const result = await api<{ ok: boolean; delivered?: string; queue?: QueueItem[]; pending?: boolean; result?: { uncertain?: boolean; delivered?: string } }>(`/api/sessions/${encodeURIComponent(sid)}/send`, {
-        body: { text: body, images: photos.length ? photos : undefined, clientMessageId, deliverAs: bridge && running ? mode : undefined },
+        body: { text: body, images: photos.length ? photos : undefined, clientMessageId, deliverAs: modes && running ? mode : undefined },
       });
       if (reload && (result.delivered ?? result.result?.delivered) !== "reloaded") throw new Error("未确认 pi 重载完成，请查看终端。");
       if (!result.ok || result.pending || result.result?.uncertain) throw new Error("发送结果尚未确认，请先查看会话记录。");
       if (result.queue) onQueue(result.queue);
+      const delivered = result.delivered ?? result.result?.delivered;
+      if (agy && delivered) setAgyReceipt({ id: clientMessageId, title: delivered === "steer" ? "插话已送出" : "已发送给 AGY，未确认插话，可能仍在排队" });
       pending.current = null;
       setPhotos([]);
       if (input.current?.value === text) {
@@ -643,6 +647,7 @@ const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge,
 
   return (
     <div className="composer">
+      {agyReceipt && <SentPill key={agyReceipt.id} title={agyReceipt.title} />}
       {err && <div className="error-box small" role="alert">{err}</div>}
       {(showHint || photos.length > 0) && !imageInput && <div className="banner" role="status">
         {unavailable}
@@ -650,7 +655,7 @@ const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge,
       </div>}
       {running && (
         <div className="modes">
-          {bridge && (
+          {modes && (
             <>
               <label>
                 <input type="radio" checked={mode === "steer"} onChange={() => setMode("steer")} /> 插话

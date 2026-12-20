@@ -327,6 +327,24 @@ export function agyEditor(screen: string, media = 0): string | null {
   return null;
 }
 
+// Only trust queue hints anchored to the current AGY input box, not text in the transcript.
+export function agyQueue(screen: string, text: string) {
+  const lines = screen.split("\n").map((l) => l.trimEnd());
+  const top = lines.findLastIndex((l, i) => /^─{20,}$/.test(l) && lines[i + 1] === ">" && /^─{20,}$/.test(lines[i + 2]));
+  if (top < 1) return null;
+  const below = lines.slice(top + 3);
+  const last = lines[top - 1];
+  if (!below.some((l) => /^ +Press up to edit queued messages\b/.test(l))) {
+    return below.some((l) => /^esc to cancel\b/.test(l)) && !last.startsWith("▸ ") && !last.includes("Sending to agent...") ? "empty" : null;
+  }
+  const sending = last === "  ⎿  Sending to agent...";
+  const row = top - (sending ? 2 : 1);
+  const prev = lines[row - 1] ?? "";
+  if (row < 1 || /^▸ |Sending to agent\.\.\./.test(prev) || text.endsWith("...") || text.endsWith("…")) return null;
+  if (lines[row] !== `▸ ${text}${sending ? "" : " (alt+m to send immediately)"}`) return null;
+  return sending ? "sending" : "ready";
+}
+
 const normalize = (s: string) => s.replace(/\s+/g, " ").replace(/(?:…|\.\.\.)$/, "").trim();
 // The picker shortens long prompts; the overview stores 160 characters.
 export function samePrompt(shown: string, prompt: string) {

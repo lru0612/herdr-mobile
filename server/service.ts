@@ -8,7 +8,7 @@ import { HerdrState, type Terminal } from "./herdr.ts";
 import { BridgeServer, type BridgeConn } from "./bridges.ts";
 import { Hub } from "./hub.ts";
 import { LiveState } from "./live-state.ts";
-import { AgyIndex, agyEditor, isAgy, menuMatches, rewindMenu } from "./agy.ts";
+import { AgyIndex, agyEditor, agyQueue, isAgy, menuMatches, rewindMenu } from "./agy.ts";
 import { planAnswer, questionMenu } from "./agy-questions.ts";
 import { ContentSearch } from "./content-search.ts";
 import { SessionIndex, type SessionMeta } from "./session-index.ts";
@@ -793,7 +793,7 @@ export class Service {
 
   /** Send a user message: through the bridge when it is there, else typed into the terminal. */
   async send(sessionId: string, text: string, clientMessageId: string, deliverAs: "steer" | "followUp" | undefined, images: Photo[] = []) {
-    if (isAgy(sessionId)) return this.agySend(sessionId, text, clientMessageId, images);
+    if (isAgy(sessionId)) return this.agySend(sessionId, text, clientMessageId, images, deliverAs === "steer");
     if (this.navigating.has(sessionId)) throw new HttpError(409, "BUSY", "正在切换分支或重载，请稍后发送");
     const key = `${sessionId}:${clientMessageId}`;
     const prev = this.dedupe.get(key);
@@ -888,7 +888,7 @@ export class Service {
   }
 
   /** One native question at a time. Never take a terminal address, keys or option labels from the phone. */
-  async agyQuestion(sessionId: string, reply?: { token: unknown; selected: unknown; text: unknown }) {
+  async agyQuestion(sessionId: string, reply?: { token: unknown; selected: unknown; text: unknown } | { token: unknown; previous: true }) {
     const agy = this.agy;
     const ask = isAgy(sessionId) && agy?.pendingQuestion(sessionId);
     const stale = () => new HttpError(409, "QUESTION_CHANGED", "题目或终端已变化，请同步后再答");
@@ -910,9 +910,19 @@ export class Service {
       const { index, checked } = menu;
       const q = ask.questions[index];
       const token = crypto.createHash("sha256").update(JSON.stringify([sessionId, address, pid, ask, menu])).digest("hex");
-      if (!reply) return { token, index, total: ask.questions.length, question: q, checked };
+      if (!reply) return { token, index, total: ask.questions.length, question: q, checked, custom: menu.custom };
       if (reply.token !== token) throw stale();
-      const { keys, text, matches, expected } = planAnswer(q, menu, reply);
+      if ("previous" in reply) {
+        if (!index) throw new HttpError(409, "FIRST_QUESTION", "已经是第一题");
+        await verify();
+        if (JSON.stringify(match(await this.screen(address))) !== JSON.stringify(menu) ||
+            JSON.stringify(agy.pendingQuestion(sessionId)) !== JSON.stringify(ask)) throw stale();
+        await this.keys(address, ["left"]);
+        if (!await this.waitScreen(address, (s) => match(s)?.index === index - 1, 2000)) throw stale();
+        await verify();
+        return { done: false };
+      }
+      const { keys, text, writeIn, matches, expected } = planAnswer(q, menu, reply);
       const ready = (s: string) => matches(match(s));
       if (keys.length) {
         await verify();
@@ -922,12 +932,20 @@ export class Service {
       await verify();
       if (!ready(await this.screen(address)) || JSON.stringify(agy.pendingQuestion(sessionId)) !== JSON.stringify(ask)) throw stale();
       await this.keys(address, ["enter"]);
-      if (text) {
-        const empty = (s: string) => matches(match(s), true);
-        if (!await this.waitScreen(address, empty, 1200)) throw stale();
+      if (writeIn) {
+        // Revisited write-ins reopen with the previous answer. Never erase a different desktop draft.
+        const writing = (s: string) => matches(questionMenu(s, ask.questions, menu.custom), true);
+        if (!await this.waitScreen(address, writing, 1200)) throw stale();
         await verify();
-        if (!empty(await this.screen(address))) throw stale();
-        await this.terminalSend(address, text);
+        if (!writing(await this.screen(address))) throw stale();
+        if (menu.custom && text !== menu.custom) {
+          await this.keys(address, ["ctrl+u"]);
+          if (!await this.waitScreen(address, (s) => matches(match(s), true), 1200)) throw stale();
+          await verify();
+          if (!matches(match(await this.screen(address)), true)) throw stale();
+        }
+        if (!text || text === menu.custom) await this.keys(address, ["enter"]);
+        else await this.terminalSend(address, text);
       }
       const done = index + 1 === ask.questions.length;
       if (!done) {
@@ -950,25 +968,27 @@ export class Service {
   }
 
   /** AGY has no bridge: the text goes to the CLI prompt, which queues it while a turn is running. */
-  private async agySend(sessionId: string, text: string, clientMessageId: string, images: Photo[]) {
+  private async agySend(sessionId: string, text: string, clientMessageId: string, images: Photo[], steer: boolean) {
     const key = `${sessionId}:${clientMessageId}`;
     const prev = this.dedupe.get(key);
     if (prev) return { ok: true, duplicate: true, pending: prev.state === "pending", result: prev.result ?? null };
     if (this.navigating.has(sessionId)) throw new HttpError(409, "BUSY", "正在处理另一个会话操作，请稍后发送");
     const address = this.agyTerminal(sessionId);
-    if (images.length && /^\s*[!/]/.test(text)) throw new HttpError(400, "AGY_CAPTION", "图片说明不能以命令开头");
+    if ((images.length || steer) && /^\s*[!/]/.test(text)) throw new HttpError(400, "AGY_CAPTION", "图片说明或插话不能以命令开头");
+    if (steer && /[\x00-\x1f\x7f]/.test(text.trim())) throw new HttpError(400, "AGY_STEER", "AGY 会折叠多行内容，插话请用单行文字或改为排队");
     this.navigating.add(sessionId);
     this.dedupe.begin(key, sessionId);
     try {
-      if (!images.length) return await this.typeInto(key, address, text, "agy");
-      return await this.agyPhotos(sessionId, key, address, text.trim() || "请看图。", images);
+      if (!images.length && !steer) return await this.typeInto(key, address, text, "agy");
+      return await this.agyCompose(sessionId, key, address, text.trim() || "请看图。", images, steer);
     } finally { this.navigating.delete(sessionId); }
   }
 
-  private async agyPhotos(sid: string, key: string, address: string, caption: string, images: Photo[]) {
+  private async agyCompose(sid: string, key: string, address: string, caption: string, images: Photo[], steer: boolean) {
     const target = this.herdr.terminals.get(address)!;
     const pid = target.foreground!.pid;
-    const verify = async (media: number) => {
+    let turn: number | undefined;
+    const verify = async (media: number, queued = false) => {
       const t = await this.herdr.call("terminal.get", { terminal: address });
       if (address.includes("/") || !pid || t?.address !== address || t.state !== "live" || t.created_ms !== target.created_ms ||
           t.foreground?.pid !== pid || !["agy", "antigravity"].includes(t.status?.app) || !["idle", "done", "working"].includes(t.status?.state)) {
@@ -978,42 +998,64 @@ export class Service {
       if (rewindMenu(screen) || agyEditor(screen, media) !== "" || this.agy?.ownerPid(sid) !== pid) {
         throw new HttpError(409, "AGY_INPUT", "请确认 AGY 会话、输入框、附件和菜单状态后再发送");
       }
+      if (steer) {
+        turn ??= t.turn;
+        if (t.status.state !== "working" || !Number.isSafeInteger(turn) || t.turn !== turn ||
+            agyQueue(screen, caption) !== (queued ? "ready" : "empty")) {
+          throw new HttpError(409, "AGY_STEER", "请确认 AGY 仍在回复且没有其他排队消息，或改用排队发送");
+        }
+      }
     };
     let dir: string | undefined;
     let paste: Promise<void> | undefined;
     let refused: unknown;
+    let sending = false;
+    let accepted = false;
     try {
-      // AGY reads the bytes into its editor before it creates a turn, even when queued.
-      dir = await fs.promises.mkdtemp("/dev/shm/herdr-mobile-");
-      const files: string[] = [];
-      for (const image of images) {
-        const file = path.join(dir, `${files.length}.${image.mimeType === "image/png" ? "png" : "jpg"}`);
-        await fs.promises.writeFile(file, image.data, { encoding: "base64", mode: 0o600, flag: "wx" });
-        files.push(file);
+      if (images.length) {
+        // AGY reads the bytes into its editor before it creates a turn, even when queued.
+        dir = await fs.promises.mkdtemp("/dev/shm/herdr-mobile-");
+        const files: string[] = [];
+        for (const image of images) {
+          const file = path.join(dir, `${files.length}.${image.mimeType === "image/png" ? "png" : "jpg"}`);
+          await fs.promises.writeFile(file, image.data, { encoding: "base64", mode: 0o600, flag: "wx" });
+          files.push(file);
+        }
+        await verify(0);
+        paste = this.herdr.pasteMedia(address, files).catch((err) => { refused = err; });
+        const ready = await this.waitScreen(address, (s) => refused || agyEditor(s, images.length) === "", 4000);
+        if (!ready || refused) throw new Error("Attachment not confirmed");
+        // Let hc finish the paste's automatic Enter before submitting the caption.
+        await new Promise((r) => setTimeout(r, 250));
       }
-      await verify(0);
-      paste = this.herdr.pasteMedia(address, files).catch((err) => { refused = err; });
-      const ready = await this.waitScreen(address, (s) => refused || agyEditor(s, images.length) === "", 4000);
-      if (!ready || refused) throw new Error("Attachment not confirmed");
-      // Let hc finish the paste's automatic Enter before submitting the caption.
-      await new Promise((r) => setTimeout(r, 250));
       await verify(images.length);
       if (refused) throw refused;
-      const sent = await this.herdr.call("terminal.send", { terminal: address, text: caption }, 90_000);
-      if (!sent?.started || !await this.waitScreen(address, (s) => agyEditor(s) === "", 1500)) {
-        throw new Error("Caption not confirmed");
-      }
-      const result = { via: "agy", started: true };
+      sending = true;
+      const sent = await this.herdr.call("terminal.send", { terminal: address, text: caption, ...(steer && { if: "working" }) }, 90_000);
+      if (!sent?.started) throw new Error("Message not confirmed");
+      accepted = true;
+      let delivered: string | undefined;
+      if (steer) {
+        // Alt+M can promote the whole queue. Never press it on a truncated preview, a draft or a different turn.
+        delivered = "agyAccepted";
+        const ready = await this.waitScreen(address, (s) => agyQueue(s, caption) === "ready", 1100);
+        if (ready && sent.status === "working" && sent.turn === turn) {
+          await verify(0, true);
+          await this.keys(address, ["alt+m"]);
+          if (await this.waitScreen(address, (s) => agyQueue(s, caption) === "sending", 1100)) delivered = "steer";
+        }
+      } else if (!await this.waitScreen(address, (s) => agyEditor(s) === "", 1500)) throw new Error("Caption not confirmed");
+      const result = { via: "agy", started: true, ...(delivered && { delivered }) };
       this.dedupe.finish(key, result);
       return { ok: true, ...result };
     } catch (err) {
-      if (!paste || terminalRefused(refused)) {
+      if (!accepted && ((!paste && (!sending || terminalRefused(err))) || terminalRefused(refused))) {
         this.dedupe.forget(key);
         if (err instanceof HttpError) throw err;
-        throw new HttpError(409, "AGY_IMAGE", "图片未发送，请检查 AGY 终端后重试");
+        throw new HttpError(409, "AGY_REFUSED", "消息未发送，请确认 AGY 已就绪后重试");
       }
       this.dedupe.finish(key, { via: "agy", uncertain: true });
-      throw new HttpError(504, "UNCERTAIN", "未确认图文发送，附件可能还在 AGY 输入框。请先查看终端，不会自动重发");
+      throw new HttpError(504, "UNCERTAIN", steer ? "未确认插话，消息可能已排队。请先检查 AGY 终端，不会自动重发" : "未确认图文发送，附件可能还在 AGY 输入框。请先查看终端，不会自动重发");
     } finally {
       await paste;
       if (dir) await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => log("AGY image cleanup failed"));

@@ -5,7 +5,7 @@ import { duration } from "./toolgroup";
 import type { AgyQuestion, Entry } from "./types";
 import { terminalHref } from "./ui";
 
-type Prompt = { token: string; index: number; total: number; question: AgyQuestion; checked: number[] };
+type Prompt = { token: string; index: number; total: number; question: AgyQuestion; checked: number[]; custom?: string };
 type Result = Extract<Entry, { kind: "toolResult" }>;
 
 function Option({ text }: { text: string }) {
@@ -46,6 +46,7 @@ export function QuestionPanel({ sid, address }: { sid: string; address: string }
   const [error, setError] = useState("");
   const [done, setDone] = useState(false);
   const [sync, setSync] = useState(0);
+  const drafts = useRef(new Map<string, { selected: number[]; custom: boolean; text: string }>());
   const body = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const box = body.current;
@@ -63,10 +64,11 @@ export function QuestionPanel({ sid, address }: { sid: string; address: string }
     setError("");
     api<Prompt>(url, { signal: abort.signal }).then((p) => {
       if (abort.signal.aborted) return;
+      const saved = drafts.current.get(p.token);
       setPrompt(p);
-      setSelected(p.checked);
-      setText("");
-      setCustom(false);
+      setSelected(saved?.selected ?? p.checked);
+      setText(saved?.text ?? p.custom ?? "");
+      setCustom(saved?.custom ?? !!p.custom);
       setCollapsed(false);
     }).catch((e) => {
       if (!abort.signal.aborted) setError(e instanceof ApiError && e.code === "NO_QUESTION" ? "AGY 等待终端操作" : "无法确认当前题目，请查看终端");
@@ -74,11 +76,14 @@ export function QuestionPanel({ sid, address }: { sid: string; address: string }
     return () => abort.abort();
   }, [url, sync]);
 
-  async function submit() {
+  async function submit(previous = false) {
     if (!prompt || busy || error || done) return;
     setBusy(true);
     try {
-      const r = await api<{ done: boolean }>(url, { body: { token: prompt.token, selected, text: custom ? text.trim() : "" } });
+      const payload = previous ? { token: prompt.token, action: "previous" } : { token: prompt.token, selected, text: custom ? text.trim() : "" };
+      const r = await api<{ done: boolean }>(url, { body: payload });
+      if (previous) drafts.current.set(prompt.token, { selected, custom, text });
+      else drafts.current.delete(prompt.token);
       if (r.done) { setDone(true); return; }
       setSync((n) => n + 1);
     } catch (e) {
@@ -118,7 +123,10 @@ export function QuestionPanel({ sid, address }: { sid: string; address: string }
         </fieldset>
       </div>
       {error ? <div className="error-box small" role="alert">{error}</div> :
-        <button className="btn primary" disabled={!valid || busy} onClick={submit}>{busy ? "正在同步…" : index + 1 === total ? "提交回答" : "下一题"}</button>}
+        <div className="question-actions">
+          {index > 0 && <button className="btn" disabled={busy} onClick={() => submit(true)}>上一题</button>}
+          <button className="btn primary" disabled={!valid || busy} onClick={() => submit()}>{busy ? "正在同步…" : index + 1 === total ? "提交回答" : "下一题"}</button>
+        </div>}
     </>}
   </section>;
 }

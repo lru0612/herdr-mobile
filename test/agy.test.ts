@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { agyEditor } from "../server/agy.ts";
+import { agyEditor, agyQueue } from "../server/agy.ts";
 import { Service } from "../server/service.ts";
 import { Api } from "../server/api.ts";
 import { questionMenu, questionsOf, readAnswer } from "../server/agy-questions.ts";
@@ -230,6 +230,68 @@ const photo = { type: "image", mimeType: "image/png", data: png.toString("base64
 const editor = `${menuRule}\n>\n${menuRule}\n? for shortcuts`;
 const attached = (n: number) => `  ▸ 📎 ${n} media attached  (ctrl+o to expand)\n${editor}`;
 
+const workingBox = `⣽  Generating...\n${menuRule}\n>\n${menuRule}\nesc to cancel   model`;
+const queuedBox = (text: string, sending = false) => `⣽  Generating...\n▸ ${text}${sending ? "\n  ⎿  Sending to agent..." : " (alt+m to send immediately)"}\n${menuRule}\n>\n${menuRule}\n  Press up to edit queued messages    model`;
+
+test("AGY steer: match only a single complete queue row above an empty editor", () => {
+  assert.equal(agyQueue(workingBox, "消息"), "empty");
+  assert.equal(agyQueue(queuedBox("消息"), "消息"), "ready");
+  assert.equal(agyQueue(queuedBox("消息", true), "消息"), "sending");
+  for (const bad of [queuedBox("消息..."), queuedBox("消息").replace("▸ ", "▸ other\n▸ "), queuedBox("消息").replace(">", "> draft"),
+    queuedBox("消息").replace("alt+m", "alt+x"), queuedBox("消息").replace("Press up", "changed"), editor, ""]) {
+    assert.equal(agyQueue(bad, "消息"), null);
+  }
+});
+
+test("AGY steer: do not promote other messages, cross turns, resend, or mark unconfirmed delivery as immediate", async (t) => {
+  const { svc } = fixture(t, user);
+  await svc.rescan();
+  const terminal = { address: "t", state: "live", labels: { "pi.item": sid }, foreground: { pid: 42 }, status: { app: "agy", state: "working" }, turn: 5 };
+  svc.herdr.terminals.set("t", terminal);
+  svc.agy!.ownerPid = () => 42;
+  let screen = queuedBox("desktop"), changeTurn = false, failKeys = false;
+  const sent: string[] = [];
+  svc.herdr.call = async (method, p: any) => {
+    assert.equal(p.terminal, "t");
+    if (method === "terminal.get") return terminal;
+    if (method === "terminal.read") return { text: screen };
+    if (method === "terminal.send") {
+      assert.equal(p.if, "working");
+      sent.push(p.text);
+      screen = queuedBox(p.text);
+      const turn = terminal.turn;
+      if (changeTurn) terminal.turn++;
+      return { started: true, turn, status: "working" };
+    }
+    assert.equal(method, "terminal.keys");
+    sent.push(...p.keys);
+    if (failKeys) throw Object.assign(new Error("busy"), { kind: "unavailable" });
+    screen = queuedBox("消息", true);
+    return {};
+  };
+  const steer = (id: string) => svc.send(sid, "消息", id, "steer");
+  await assert.rejects(steer("test-steer"), /排队/);
+  screen = workingBox.replace(">", "> draft");
+  await assert.rejects(steer("test-steer"), /输入框/);
+  assert.deepEqual(sent, []);
+  screen = workingBox;
+  assert.equal((await steer("test-steer") as any).delivered, "steer");
+  await steer("test-steer");
+  assert.deepEqual(sent, ["消息", "alt+m"]);
+  screen = workingBox;
+  changeTurn = true;
+  await assert.rejects(steer("stale-id"), /不会自动重发/);
+  assert.equal((await steer("stale-id") as any).result.uncertain, true);
+  assert.deepEqual(sent, ["消息", "alt+m", "消息"]);
+  screen = workingBox;
+  changeTurn = false;
+  failKeys = true;
+  await assert.rejects(steer("refused-keys"), /不会自动重发/);
+  assert.equal((await steer("refused-keys") as any).result.uncertain, true);
+  assert.deepEqual(sent, ["消息", "alt+m", "消息", "消息", "alt+m"]);
+  await assert.rejects(svc.send(sid, "message\ncontinued", "two-lines", "steer"), /单行/);
+});
+
 test("AGY photos: recognize pending media, not images from completed prompts", () => {
   assert.equal(agyEditor(`  ▸ 📎 1 image(s) (104 B)  (ctrl+o to expand)\nanswer\n${editor}`), "");
   assert.equal(agyEditor(attached(2)), null);
@@ -338,7 +400,7 @@ test("AGY questions: check all wrapped labels, selection mode and empty write-in
   const parsed = questionsOf(JSON.stringify(questions))!;
   assert.equal(questionsOf([{ question: "bad", options: [1, 2] }]), undefined);
   const wrapped = firstMenu.replace("颜色", "颜\n色").replace(" 暖色", "\n暖色");
-  assert.deepEqual(questionMenu(wrapped, parsed), { index: 0, cursor: 0, checked: [], writing: false });
+  assert.deepEqual(questionMenu(wrapped, parsed), { index: 0, cursor: 0, checked: [], writing: false, custom: undefined });
   for (const s of [firstMenu.replace("蓝色", "蓝…"), firstMenu.replace("1/2", "1/3"), firstMenu.replace("  2.", "> 2."),
     firstMenu.replace("enter Select", "enter Confirm"), secondMenu.replace("[x] ", ""), "Permission required"]) {
     assert.equal(questionMenu(s, parsed), null);
@@ -352,6 +414,39 @@ test("AGY questions: check all wrapped labels, selection mode and empty write-in
   assert.throws(() => readAnswer(parsed[0], [1], "另填"));
   assert.throws(() => readAnswer(parsed[1], [], "a\nb"));
   assert.deepEqual(readAnswer(parsed[1], [1], " 苹果 "), { selected: [1], text: "苹果" });
+});
+
+test("AGY questions: previous moves left only, checks stale menus and restores native answers", async (t) => {
+  const { svc } = fixture(t, user + line(1, "PLANNER_RESPONSE", { tool_calls: [{ name: "ask_question", args: { questions } }] }));
+  await svc.rescan();
+  const terminal = { address: "t", state: "live", labels: { "pi.item": sid }, foreground: { pid: 42 }, status: { app: "agy", state: "blocked" } };
+  svc.herdr.terminals.set("t", terminal);
+  svc.agy!.ownerPid = () => 42;
+  let screen = secondMenu;
+  const sent: string[][] = [];
+  svc.herdr.call = async (method, p: any) => {
+    if (method === "terminal.get") return terminal;
+    if (method === "terminal.read") return { text: screen };
+    assert.equal(method, "terminal.keys");
+    sent.push(p.keys);
+    screen = firstMenu.replace("蓝色", "✓ 蓝色");
+    return {};
+  };
+  const get = async () => { const p = await svc.agyQuestion(sid); assert.ok("token" in p); return p; };
+  const second = await get();
+  const back = (token: string) => svc.agyQuestion(sid, { token, previous: true });
+  screen = secondMenu.replace("[x]", "[ ]");
+  await assert.rejects(back(second.token), /变化/);
+  screen = secondMenu;
+  assert.deepEqual(await back(second.token), { done: false });
+  await assert.rejects(back(second.token), /变化/);
+  const first = await get();
+  assert.deepEqual(first.checked, [1]);
+  await assert.rejects(back(first.token), /第一题/);
+  assert.deepEqual(sent, [["left"]]);
+  screen = firstMenu.replace("Write-in...", "✓ 薄荷绿");
+  assert.equal((await get()).custom, "薄荷绿");
+  assert.equal(questionMenu(screen.replace("蓝色", "✓ 蓝色"), questions), null);
 });
 
 test("AGY questions: answer only a matching live dialog, never replay a submitted or desktop answer", async (t) => {
