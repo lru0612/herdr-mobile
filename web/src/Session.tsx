@@ -4,7 +4,7 @@ import { appendNew, forgetTail, mergeTail, olderBatch, PAGE_SIZE, recentTail, re
 import { collapsedSteps, duration, groupSteps, groupTurns, parseArgs, toolKind, toolSummary, type ProcessRow, type ToolRun } from "./toolgroup";
 import { MAX_PHOTOS, Picture, preparePhoto, type Photo } from "./Photos";
 import { isAgySession } from "./navigation";
-import { trackLaunch, useStore } from "./store";
+import { loadTree, toast, trackLaunch, useStore } from "./store";
 import { MessageMenu, type MenuAction } from "./MessageMenu";
 import { TurnRail, useCurrentTurn, type Turn } from "./TurnRail";
 import { STATUS_TEXT, StatusDot, clock, go, sessionHref, terminalHref } from "./ui";
@@ -919,8 +919,7 @@ export default function SessionView({ sid }: { sid: string }) {
         ? { key: "rewind", label: "从这里重写", hint: "回到这条提问之前", confirm: { title: "回到这条提问之前？", text: `提问会放回输入框。${undo}`, ok: "回退" } }
         : { key: "rewind", label: "回退到这里", hint: "保留这条回复", confirm: { title: "回退到这条回复？", text: `之后的对话会移出上下文。${undo}`, ok: "回退" } };
     const fork: MenuAction = { key: "fork", label: "从这里分支",
-      hint: agy ? "当前终端切到新分支" : entry.kind === "user" ? "新标签页，提问放进输入框" : "新标签页继续，原对话不变",
-      ...(agy ? { confirm: { title: "新建 AGY 分支？", text: "终端会切换到新分支，原会话保留在列表里。", ok: "分支" } } : {}) };
+      hint: entry.kind === "user" ? "提问放进新分支，留在当前会话" : "另建会话，留在当前对话" };
     // pi keeps no file for a branch with nothing before its first prompt.
     return { previous, note, actions: !agy && entry.id === turns[0]?.id ? [rewind] : [rewind, fork] };
   }
@@ -946,10 +945,12 @@ export default function SessionView({ sid }: { sid: string }) {
       const r = await api<{ sessionId?: string; draft?: string; terminalDraft?: boolean }>(
         `/api/sessions/${encodeURIComponent(sid)}/entries/${encodeURIComponent(entry.id)}/branch`,
         { body: { action: key, leafId: leaf, previous: !forking && previous } });
-      if (forking && r.sessionId) {
+      if (forking) {
+        if (!r.sessionId || r.sessionId === sid) throw new Error("未确认新分支，请先查看会话列表");
         try { if (r.draft) localStorage.setItem(`hm.draft.${r.sessionId}`, r.draft); } catch { /* Private mode. */ }
         if (!agy) trackLaunch(r.sessionId, treeSession?.p.name || "分支", undefined, true);
-        if (location.hash === sessionHref(sid)) go(sessionHref(r.sessionId));
+        void loadTree();
+        toast({ title: "已创建分支", body: r.terminalDraft ? "点此打开，草稿在新终端中" : "点此打开新会话", url: sessionHref(r.sessionId) });
         return;
       }
       forgetTail(sid);
@@ -958,9 +959,12 @@ export default function SessionView({ sid }: { sid: string }) {
       await reload(true);
       bottom();
     } catch (e) {
-      setActionErr((e as Error).message);
+      const error = (e as Error).message;
+      const terminal = forking && e instanceof ApiError && e.code === "AGY_FORK" && e.terminal;
+      if (terminal) toast({ title: "分支需要确认", body: `点此检查新终端 ${terminal}`, url: terminalHref(terminal) });
+      setActionErr(error);
       if (guess) setRestored({ text: "", replace: guess });
-      void reload(true);
+      if (!forking) void reload(true);
     } finally {
       setBusy(null);
       setMenu(null);

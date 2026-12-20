@@ -19,7 +19,7 @@ function check() {
   }));
   const hello = replies.get(1);
   const required = ["terminal.run", "terminal.list", "terminal.get", "terminal.read", "terminal.attach", "terminal.send",
-    "terminal.keys", "terminal.interrupt", "doc.get", "doc.set", "events.subscribe"];
+    "terminal.keys", "terminal.interrupt", "terminal.label", "doc.get", "doc.set", "events.subscribe"];
   if (hello?.generation !== 1 || !required.every((m) => hello.methods?.includes(m))) throw new Error();
   console.log(`herdr-core ${hello.version} · generation 1 · required methods OK`);
   step = "doc.get (check the core and HERDR_MOBILE_ORG_DOC)";

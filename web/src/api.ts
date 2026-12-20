@@ -3,10 +3,12 @@
 export class ApiError extends Error {
   status: number;
   code: string;
-  constructor(status: number, code: string, message: string) {
+  terminal?: string;
+  constructor(status: number, code: string, message: string, terminal?: string) {
     super(message);
     this.status = status;
     this.code = code;
+    this.terminal = terminal;
   }
 }
 
@@ -37,7 +39,7 @@ export async function api<T = any>(path: string, init: { method?: string; body?:
     throw new ApiError(res.status, "LOGIN_EXPIRED", "登录已过期，正在重新加载");
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(res.status, data?.error?.code ?? "ERROR", data?.error?.message ?? `HTTP ${res.status}`);
+  if (!res.ok) throw new ApiError(res.status, data?.error?.code ?? "ERROR", data?.error?.message ?? `HTTP ${res.status}`, data?.error?.terminal);
   return data as T;
 }
 

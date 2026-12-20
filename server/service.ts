@@ -710,33 +710,47 @@ export class Service {
     return this.keys(address, [...text, "enter"]);
   }
 
-  /** AGY must be idle in its own conversation with an empty input box before we type a command. */
-  private async agyIdle(address: string, sessionId: string) {
+  private async agyOwner(address: string, sessionId: string, pid?: number) {
     const t = await this.herdr.call("terminal.get", { terminal: address });
     const state = t?.status?.state;
     if (t?.address !== address || t?.state !== "live" || !["agy", "antigravity"].includes(t.status?.app) ||
-        !["idle", "done"].includes(state) || !t.foreground?.pid || this.agy?.ownerPid(sessionId) !== t.foreground.pid) {
+        !["idle", "done"].includes(state) || !t.foreground?.pid || (pid && pid !== t.foreground.pid) || this.agy?.ownerPid(sessionId) !== t.foreground.pid) {
       throw new HttpError(409, "AGY_BUSY", "请等 AGY 空闲，并确认终端仍在这个会话");
     }
+    return t.foreground.pid as number;
+  }
+
+  // Only the terminal receiving /rewind needs a blank editor. The source may have a draft.
+  private async agyIdle(address: string, sessionId: string, expectedPid?: number) {
+    const pid = await this.agyOwner(address, sessionId, expectedPid);
     const screen = await this.screen(address);
     const editor = agyEditor(screen);
     if (rewindMenu(screen) || editor === null || editor !== "") {
       throw new HttpError(409, "AGY_INPUT", editor === null ? "没认出 AGY 的输入框，请查看终端后重试" : "AGY 输入框有文字或菜单未关，请先在终端处理");
     }
-    return t.foreground.pid as number;
+    return pid;
   }
 
   /** Pick prompt `target` in AGY's /rewind list after checking the rows on screen, then empty its input box. */
-  private async agyRewind(address: string, id: string, prompts: Turn[], target: number) {
+  private async agyRewind(address: string, id: string, prompts: Turn[], target: number, expectedPid?: number) {
+    const pid = await this.agyIdle(address, id, expectedPid);
+    const press = async (keys: string[]) => {
+      await this.agyOwner(address, id, pid);
+      await this.keys(address, keys);
+    };
     await this.command(address, "/rewind");
     if (!await this.waitScreen(address, (s) => rewindMenu(s)?.at(-1)?.selected, 4000)) {
       throw new HttpError(504, "AGY_REWIND", "AGY 没有打开回退列表，请查看终端");
     }
-    await this.keys(address, Array(prompts.length - target).fill("up"));
+    await press(Array(prompts.length - target).fill("up"));
     const menu = await this.waitScreen(address, (s) => { const m = rewindMenu(s); return m && !m.at(-1)!.selected ? m : null; }, 3000);
     if (!menu || !menuMatches(menu, prompts.map((p) => p.text), target)) {
-      await this.keys(address, ["esc"]);
+      if (menu) await press(["esc"]);
       throw new HttpError(409, "AGY_MISMATCH", "AGY 的回退列表和手机记录对不上，已取消");
+    }
+    await this.agyOwner(address, id, pid);
+    if (JSON.stringify(rewindMenu(await this.screen(address))) !== JSON.stringify(menu) || this.agy!.ownerPid(id) !== pid) {
+      throw new HttpError(409, "AGY_MISMATCH", "AGY 的回退列表已经变化，请检查终端");
     }
     await this.keys(address, ["enter"]);
     const step = Number(prompts[target].id.slice(1));
@@ -744,8 +758,87 @@ export class Service {
     if (!screen) throw new HttpError(409, "AGY_PENDING", "AGY 还在等你在终端确认（例如是否还原文件）");
     // AGY puts the prompt back in its input box; empty it so a phone send does not append to it.
     if (!agyEditor(screen)) return true;
-    await this.keys(address, ["ctrl+u"]);
+    if (agyEditor(await this.screen(address)) !== agyEditor(screen)) return false;
+    await press(["ctrl+u"]);
     return Boolean(await this.waitScreen(address, (s) => agyEditor(s) === "", 2000));
+  }
+
+  /** AGY explicitly offers /fork in a second client. Never type in the source terminal. */
+  private async forkAgy(source: string, sid: string, cwd: string, leaf: string, prompts: Turn[], target: number) {
+    const agy = this.agy!;
+    const owner = await this.agyOwner(source, sid);
+    const at = agy.stepEnd(sid);
+    const stamp = agy.stamp(sid);
+    if (at == null || !stamp || agy.page(sid, null, 1)?.leafId !== leaf) throw new HttpError(409, "AGY_FORK", "无法核实原会话的分支位置");
+    const nonce = crypto.randomUUID();
+    const run = await this.startAgy(cwd, sid, nonce);
+    const { address, created_ms: created } = run.terminal ?? {};
+    if (typeof address !== "string" || !/^t[a-z0-9]+$/.test(address) || address === source || !created || run.terminal.labels?.["herdr-mobile.fork"] !== nonce) {
+      throw new HttpError(409, "AGY_FORK", "未确认独立分支终端，未向原会话输入");
+    }
+    const uuid = sid.slice("antigravity:".length);
+    const check = async () => {
+      const t = await this.herdr.call("terminal.get", { terminal: address });
+      if (t?.address !== address || t.state !== "live" || t.created_ms !== created || t.cwd !== cwd ||
+          t.labels?.["herdr-mobile.fork"] !== nonce || t.foreground?.pid === owner) {
+        throw new HttpError(409, "AGY_FORK", "独立分支终端已变化");
+      }
+      return t;
+    };
+    let reserved: string | undefined;
+    try {
+      const ready = (s: string) => agyEditor(s) === "" && !rewindMenu(s) &&
+        /⚠ Conversation already open\s+⎿\s+When you opened this conversation it was already open in another CLI instance on this machine\. Sending messages from both may cause conflicts\. Use \/fork to continue here separately\.\s+─{20,}\n>\s*\n─{20,}\s+\? for shortcuts[^\n]*\s*$/.test(s);
+      if (!await this.waitScreen(address, ready, 15000)) throw new HttpError(409, "AGY_FORK", "没有识别到 AGY 的独立分支提示");
+      const t = await check();
+      const pid = t.foreground?.pid;
+      const argv: string[] = t.foreground?.argv ?? [];
+      const option = argv.indexOf("--conversation");
+      if (!pid || t.foreground.cwd !== cwd || option < 0 || argv[option + 1] !== uuid ||
+          !["agy", "antigravity"].includes(t.status?.app) || t.status.state !== "idle" || agy.heldBy(pid, sid)) {
+        throw new HttpError(409, "AGY_FORK", "无法确认新终端中的 AGY 进程");
+      }
+      await this.agyOwner(source, sid, owner);
+      if (agy.stamp(sid) !== stamp || agy.page(sid, null, 1)?.leafId !== leaf || !ready(await this.screen(address)) ||
+          (await check()).foreground?.pid !== pid || agy.ownerPid(sid) !== owner) throw new HttpError(409, "STALE", "原会话或新终端已变化");
+      await this.command(address, "/fork");
+      const child = await this.waitScreen(address, (s) => s.includes("Forked conversation.") && s.includes(`To go back, use: /resume ${uuid}`) && agyEditor(s) === ""
+        ? agy.heldBy(pid, sid) : null, 6000);
+      if (!child || agy.byId.has(child) || this.navigating.has(child) || agy.ownerPid(sid) !== owner || agy.stepEnd(child) !== at || agy.stamp(sid) !== stamp) {
+        throw new HttpError(409, "AGY_FORK", "未能核实分支来源和历史边界");
+      }
+      await this.agyOwner(address, child, pid);
+      this.navigating.add(child);
+      reserved = child;
+      let cleared: boolean;
+      try {
+        cleared = target < 0 || await this.agyRewind(address, child, prompts, target, pid);
+      } finally {
+        // Keep the new conversation discoverable even if the CLI still needs a manual choice.
+        agy.recordFork(child, sid, Math.min(at, agy.stepEnd(child) ?? at));
+      }
+      // The summary row may arrive after the CLI has already displayed the fork.
+      for (const end = Date.now() + 4000; ; await new Promise((r) => setTimeout(r, 200))) {
+        await this.refreshAgy();
+        if (agy.byId.get(child)?.parent === sid && agy.byId.get(child)?.cwd === cwd) break;
+        if (Date.now() >= end) throw new HttpError(409, "AGY_FORK", "分支已创建，记录还未同步");
+      }
+      await this.agyOwner(address, child, pid);
+      const labeled = await this.herdr.call("terminal.label", { terminal: address, labels: { ...run.labels, "pi.item": child } });
+      if (labeled?.address !== address || labeled.created_ms !== created || labeled.labels?.["pi.item"] !== child) {
+        throw new HttpError(409, "AGY_FORK", "分支已创建，未确认新终端归属");
+      }
+      this.herdr.terminals.set(address, labeled);
+      await this.placeMobileFork(cwd, child, sid);
+      this.scheduleTree(0);
+      this.scheduleLive(0);
+      return { id: child, cleared };
+    } catch (err) {
+      const reason = err instanceof HttpError ? err.message : "未确认分支状态";
+      throw new HttpError(409, "AGY_FORK", `${reason}。请检查新终端 ${address}，不要重复创建`, address);
+    } finally {
+      if (reserved) this.navigating.delete(reserved);
+    }
   }
 
   private async agyBranch(sessionId: string, entryId: string, leafId: string, action: "fork" | "rewind", previous: boolean) {
@@ -767,23 +860,13 @@ export class Service {
     const prompt = wanted && target >= 0 ? agy.page(sessionId, null, 1, prompts[target].id)?.entries[0] : null;
     this.navigating.add(sessionId);
     try {
-      const pid = await this.agyIdle(address, sessionId);
-      let id = sessionId;
-      if (action === "fork") {
-        const at = agy.stepEnd(sessionId) ?? Number.MAX_SAFE_INTEGER;
-        await this.command(address, "/fork");
-        let child: string | null = null;
-        for (const end = Date.now() + 6000; !child && Date.now() < end; await new Promise((r) => setTimeout(r, 150))) {
-          child = agy.ownerPid(sessionId) === pid ? null : agy.heldBy(pid, sessionId);
-        }
-        if (!child) throw new HttpError(504, "AGY_FORK", "AGY 没有切换到新分支，请查看终端");
-        agy.recordFork(child, sessionId, at);
-        await Promise.all([this.refreshAgy(), this.placeMobileFork(source.cwd, child, sessionId)]);
-        id = child;
+      const { id, cleared } = action === "fork"
+        ? await this.forkAgy(address, sessionId, source.cwd, leafId, prompts, target)
+        : { id: sessionId, cleared: await this.agyRewind(address, sessionId, prompts, target) };
+      if (action === "rewind") {
+        await this.refreshAgy();
+        this.checkTail(sessionId);
       }
-      const cleared = target < 0 || await this.agyRewind(address, id, prompts, target);
-      await this.refreshAgy();
-      this.checkTail(sessionId);
       const draft = cleared && prompt?.kind === "user" ? prompt.text : "";
       return { ok: true, draft, ...(id !== sessionId ? { sessionId: id } : {}), ...(cleared ? {} : { terminalDraft: true }) };
     } finally {
@@ -1137,20 +1220,27 @@ export class Service {
   }
 
   /** Reopen an Antigravity conversation the way the CLI resumes it: agy --conversation <uuid>. */
-  private async launchAgy(cwd: string, sessionId: string) {
+  private async startAgy(cwd: string, sessionId: string, fork?: string) {
     const sp = (this.herdr.herdrApp.value?.spaces ?? []).find((s: any) => s.folder === cwd);
     if (!sp) throw new HttpError(409, "NO_SPACE", "桌面上还没有这个项目的空间，请在桌面打开一次这个项目");
     const uuid = sessionId.slice("antigravity:".length);
     if (!/^[a-f0-9-]{36}$/i.test(uuid)) throw new HttpError(400, "BAD_ID", "无效的会话 ID");
     const shell = this.shell();
     const tab = `tbpi${djb2(sessionId)}${Date.now().toString(36)}`;
-    const r = await this.herdr.call("terminal.run", {
-      argv: [shell, "-lic", `agy --conversation ${uuid}; exec ${shell} -l`], cwd, keep: true, no_parent: true,
-      labels: { "herdr.space": sp.id, "herdr.tab": tab, "pi.harness": "antigravity", "pi.item": sessionId },
+    const labels = { "herdr.space": sp.id, "herdr.tab": tab, "pi.harness": "antigravity" };
+    const terminal = await this.herdr.call("terminal.run", {
+      argv: [shell, "-lic", fork ? `exec agy --conversation ${uuid}` : `agy --conversation ${uuid}; exec ${shell} -l`],
+      cwd, keep: true, no_parent: true,
+      // Publish desktop labels only after the isolated client owns its new conversation.
+      labels: fork ? { "herdr-mobile.fork": fork } : { ...labels, "pi.item": sessionId },
     }, 30_000);
-    log(`launched agy ${uuid} in ${r?.address ?? "?"}`);
+    return { terminal, labels, tab };
+  }
+
+  private async launchAgy(cwd: string, sessionId: string) {
+    const { terminal, tab } = await this.startAgy(cwd, sessionId);
     this.scheduleLive();
-    return { ok: true, address: r?.address ?? null, sessionId, tab };
+    return { ok: true, address: terminal?.address ?? null, sessionId, tab };
   }
 
   async newSession(projectKey: string, folderId: string | null, sid: string = crypto.randomUUID()) {

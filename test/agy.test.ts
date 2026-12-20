@@ -605,6 +605,22 @@ test("AGY: rewind can change the stored trajectory without truncating the transc
   svc.setFocus([], [sid]);
 });
 
+test("AGY: a nested fork inherits bounded ancestor history even before it writes its own transcript", async (t) => {
+  const { svc, insert } = fixture(t, user + line(1, "PLANNER_RESPONSE", { content: "first" }) + line(2, "PLANNER_RESPONSE", { content: "excluded" }));
+  const a = uuid.replace(/a+$/, "bbbbbb"), b = uuid.replace(/a+$/, "cccccc");
+  const one = `antigravity:${a}`, two = `antigravity:${b}`;
+  const first = insert(a, project.path);
+  insert(b, project.path);
+  svc.agy!.recordFork(one, sid, 2);
+  svc.agy!.recordFork(two, one, 3);
+  await svc.rescan();
+  assert.equal(svc.agy!.byId.get(two)?.parent, one);
+  assert.equal(svc.page(two, null, 5)?.leafId, "s1");
+  fs.writeFileSync(first, line(2, "USER_INPUT", { source: "USER_EXPLICIT", content: "new" }));
+  await svc.rescan();
+  assert.deepEqual(svc.turns(two)?.map((r) => r.text), ["请检查", "new"]);
+});
+
 test("AGY: rewind and fork from the phone pick a prompt only after the rows on screen match", async (t) => {
   const ask = (i: number, text: string) => line(i, "USER_INPUT", { source: "USER_EXPLICIT", content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` });
   const long = "第二个问题：请把整个移动端的分支与回退流程重新梳理一遍，并给出可以直接执行的步骤。".repeat(4);
@@ -623,7 +639,7 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
     for (let i = 0; i < n; i++) d.exec(`INSERT INTO steps VALUES (${i})`);
     return d;
   };
-  // A scripted AGY: an input box, the /rewind picker, and /fork moving the lock to a new conversation.
+  // In-place rewind operates on the parent. Fork must use a second CLI with a separate lock.
   const child = uuid.replace(/a+$/, "cccccc");
   const agy = { id: uuid, db: open(uuid, 6), menu: -1, editor: "", extra: false };
   const locks = path.join(root, "locks");
@@ -632,7 +648,8 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
     fs.writeFileSync(lock, "");
     const st = fs.statSync(lock);
     const dev = [(st.dev >> 8) & 4095, (st.dev & 255) | ((st.dev >> 12) & ~255)].map((x) => x.toString(16).padStart(2, "0")).join(":");
-    fs.writeFileSync(locks, `1: FLOCK  ADVISORY  WRITE 4242 ${dev}:${st.ino} 0 EOF\n`);
+    const pid = id === uuid ? 4242 : 5252;
+    fs.appendFileSync(locks, `${pid}: FLOCK  ADVISORY  WRITE ${pid} ${dev}:${st.ino} 0 EOF\n`);
   };
   hold(uuid);
   svc.agy!.locksFile = locks;
@@ -647,11 +664,35 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
   };
   const terminal = { address: "t7", state: "live", cwd: project.path, created_ms: 1, labels: { "pi.item": sid }, foreground: { pid: 4242 }, status: { app: "antigravity", state: "done" } };
   const sent: string[] = [];
-  let typed = "";
+  let typed = "", forking = false, badArg = false;
+  const second = { ...terminal, address: "t8", created_ms: 2, labels: {} as Record<string, string>,
+    foreground: { pid: 5252, cwd: project.path, argv: ["agy", "--conversation", uuid] }, status: { app: "agy", state: "idle" } };
+  const notice = "⚠ Conversation already open\n  ⎿  When you opened this conversation it was already open in another CLI instance on this machine. Sending messages from both may cause conflicts. Use /fork to continue here separately.\n";
   svc.herdr.call = async (method: string, p: any) => {
-    assert.equal(p.terminal, "t7");
-    if (method === "terminal.get") return terminal;
-    if (method === "terminal.read") return { text: screen() };
+    if (method === "terminal.run") {
+      assert.ok(forking && p.no_parent && p.keep && p.labels["herdr-mobile.fork"]);
+      assert.equal(p.labels["pi.item"], undefined);
+      assert.equal(p.argv[2], `exec agy --conversation ${uuid}`);
+      assert.equal(p.cwd, project.path);
+      second.labels = p.labels;
+      second.foreground.argv[2] = badArg ? child : uuid;
+      svc.herdr.terminals.set(second.address, second);
+      assert.equal(svc.agy!.resolve(second), null);
+      assert.equal(svc.liveInfos().sessions.get(sid)?.address, terminal.address);
+      return second;
+    }
+    if (method === "terminal.get") return p.terminal === "t7" ? terminal : second;
+    assert.equal(p.terminal, forking ? "t8" : "t7", "no fork input may reach the original terminal");
+    if (method === "terminal.read") {
+      const prefix = !forking ? "" : agy.id === uuid ? notice : `Forked conversation.\nTo go back, use: /resume ${uuid}\n`;
+      return { text: prefix + screen().replace("> 第一个问题\n\n", "") };
+    }
+    if (method === "terminal.label") {
+      assert.equal(p.labels["pi.item"], `antigravity:${child}`);
+      assert.equal(p.labels["herdr.space"], "sp");
+      Object.assign(second.labels, p.labels);
+      return second;
+    }
     assert.equal(method, "terminal.keys");
     for (const key of p.keys) {
       if (key.length === 1) {
@@ -665,7 +706,6 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
         agy.db = open(child, 0);
         agy.id = child;
         insert(child, project.path);
-        fs.rmSync(path.join(presence, `${uuid}.lock`));
         hold(child);
       }
       if (typed) {
@@ -710,16 +750,31 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
 
   // Branch before the long prompt: the new conversation inherits the log up to it.
   sent.length = 0;
+  forking = true;
+  await assert.rejects(svc.branch(sid, "s2", leaf(), "fork", false), /空间/);
+  svc.herdr.herdrApp.value = { spaces: [{ id: "sp", folder: project.path, tabs: [] }] };
+  badArg = true;
+  await assert.rejects(svc.branch(sid, "s2", leaf(), "fork", false), { code: "AGY_FORK", terminal: "t8", message: /AGY 进程/ });
+  assert.deepEqual(sent, []);
+  badArg = false;
+  const before = svc.page(sid, null, 15);
   const fork = await svc.branch(sid, "s2", leaf(), "fork", false);
   assert.deepEqual(fork, { ok: true, draft: long, sessionId: `antigravity:${child}` });
   assert.deepEqual(sent, ["/fork", "/rewind", "up", "enter", "ctrl+u"]);
   assert.equal(svc.agy!.stepEnd(sid), 4);
   assert.deepEqual(svc.page(fork.sessionId!, null, 15)!.entries.map((e) => e.id), ["s0", "s1"]);
-  assert.equal(svc.agy!.resolve(terminal), fork.sessionId);
+  assert.deepEqual(svc.page(sid, null, 15), before);
+  assert.equal(svc.agy!.resolve(terminal), sid);
+  assert.equal(svc.agy!.resolve(second), fork.sessionId);
+  assert.equal(svc.agy!.ownerPid(sid), 4242);
+  assert.equal(svc.agy!.ownerPid(fork.sessionId!), 5252);
+  assert.equal(svc.liveInfos().sessions.get(sid)?.address, "t7");
+  assert.equal(svc.liveInfos().sessions.get(fork.sessionId!)?.address, "t8");
+  assert.equal(svc.page(fork.sessionId!, null, 1)?.parent, sid);
   assert.deepEqual(folder(), [fork.sessionId, sid]);
   await svc.rescan();
   assert.deepEqual(folder(), [fork.sessionId, sid]);
-  assert.ok(fs.readFileSync(path.join(root, "agy-forks.json"), "utf8").includes(child));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, "agy-forks.json"), "utf8"))[child].at, 2);
 });
 
 test("AGY: a stopped turn reads as aborted, without a duplicate API error step", async (t) => {

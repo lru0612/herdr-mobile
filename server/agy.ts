@@ -19,8 +19,8 @@ export const isAgy = (id: string) => id.startsWith(prefix);
 export type AgySummary = {
   id: string; name: string; cwd: string; path: string; mtime: number; stamp: string; parent: string | null;
   stepEnd?: number; dbStamp?: string;
-  /** A fork made from the phone: its source log until the fork, as it was then. */
-  base?: { path: string; at: number; cutoff: number };
+  /** Oldest first. AGY may have no log of its own until its first new turn. */
+  bases?: { path: string; below: number; cutoff: number }[];
 };
 type Fork = { source: string; at: number; cutoff: number };
 
@@ -422,16 +422,28 @@ export class AgyIndex {
             const pid = this.ownerPid(id, owners);
             if (pid) this.held.set(pid, this.held.has(pid) ? null : id);
             const fork = this.forks.get(uuid);
-            const inherited = fork && transcript(root, fork.source);
-            const source = transcript(root, uuid) ?? inherited;
+            const bases: NonNullable<AgySummary["bases"]> = [];
+            let source = transcript(root, uuid);
+            const seen = new Set([uuid]);
+            let below = Infinity, cutoff = Infinity;
+            for (let f = fork; f && !seen.has(f.source); f = this.forks.get(f.source)) {
+              seen.add(f.source);
+              below = Math.min(below, f.at);
+              cutoff = Math.min(cutoff, f.cutoff);
+              const inherited = transcript(root, f.source);
+              if (!inherited) continue;
+              bases.unshift({ path: inherited.file, below, cutoff });
+              source ??= inherited;
+            }
             if (!source) continue;
             const { file, size } = source;
             const parent = String(row.parent_conversation_id);
             if (UUID.test(parent) && size < 64 * 1024 && systemStub(file)) continue;
             const bounds = trajectory(root, uuid, this.byId.get(id));
             const title = userText(String(row.title || row.preview || "")).replace(/\s+/g, " ").trim().slice(0, 160);
-            next.set(id, { id, cwd, path: file, stamp: source.stamp, ...bounds, parent: UUID.test(parent) ? prefix + parent : null,
-              base: inherited ? { path: inherited.file, at: fork.at, cutoff: fork.cutoff } : undefined,
+            next.set(id, { id, cwd, path: file, stamp: source.stamp, ...bounds,
+              parent: fork ? prefix + fork.source : UUID.test(parent) ? prefix + parent : null,
+              bases: bases.length ? bases : undefined,
               name: title || `${fork ? "AGY 分支" : UUID.test(parent) ? "AGY 子任务" : "AGY"} · ${uuid.slice(0, 6)}`,
               mtime: Date.parse(String(row.last_modified_time).replace(" ", "T")) || 0 });
           }
@@ -455,11 +467,16 @@ export class AgyIndex {
   resolve(t: Terminal) {
     const label = t.labels?.["pi.item"];
     const option = /(?:^|\s)--conversation[=\s]+['"]?([\da-f-]{36})(?=['";\s]|$)/i;
-    const arg = t.foreground?.argv?.join(" ").match(option)?.[1] ?? t.argv?.join(" ").match(option)?.[1];
-    if (arg && label && isAgy(label) && prefix + arg !== label) return null;
-    const candidate = arg ? prefix + arg : label && isAgy(label) ? label : this.aliases.get(`${t.address}:${t.created_ms}:${t.pid}`);
-    // /fork and /resume change the lock, not the original launch arguments.
+    const args = t.foreground?.argv?.join(" ").match(option)?.[1] ?? t.argv?.join(" ").match(option)?.[1];
+    const arg = args ? prefix + args : null;
+    // A new fork terminal was opened with the parent's argv. Never route the parent there.
     const held = t.foreground?.pid ? this.held.get(t.foreground.pid) : undefined;
+    if (t.labels?.["herdr-mobile.fork"]) {
+      return held && held !== arg && this.byId.get(held)?.cwd === (t.foreground?.cwd ?? t.cwd) ? held : null;
+    }
+    if (arg && label && isAgy(label) && arg !== label) return null;
+    const candidate = arg ?? (label && isAgy(label) ? label : this.aliases.get(`${t.address}:${t.created_ms}:${t.pid}`));
+    // /fork and /resume change the lock, not the original launch arguments.
     if (held !== undefined && held !== candidate) {
       if (!held || !this.byId.has(held) || this.byId.get(held)?.cwd !== (t.foreground?.cwd ?? t.cwd)) return null;
       return held;
@@ -540,7 +557,7 @@ export class AgyIndex {
       if (ref?.type !== "USER_INPUT") return null;
       const uri = uploadedImages(readStep(fd(ref), ref))[index];
       if (!uri) return null;
-      const log = meta.base && !ref.layer ? meta.base.path : meta.path;
+      const log = meta.bases?.[ref.layer ?? 0]?.path ?? meta.path;
       const dir = path.resolve(path.dirname(log), "../..", ".user_uploaded");
       return uri === path.join(dir, path.basename(uri)) ? uri : null;
     });
@@ -593,8 +610,8 @@ export class AgyIndex {
   private withRows<T>(id: string, fn: (rows: Ref[], fd: (r: Ref) => number, meta: AgySummary) => T): T | null {
     const meta = this.byId.get(id);
     if (!meta) return null;
-    const layers = [...(meta.base ? [{ ...meta.base, below: meta.base.at }] : []),
-      ...(meta.path !== meta.base?.path ? [{ path: meta.path, cutoff: Infinity, below: Infinity }] : [])];
+    const layers = [...(meta.bases ?? [])];
+    if (meta.path !== layers.at(-1)?.path) layers.push({ path: meta.path, cutoff: Infinity, below: Infinity });
     const fds: number[] = [];
     try {
       try {

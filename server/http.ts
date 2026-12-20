@@ -5,10 +5,12 @@ import http from "node:http";
 export class HttpError extends Error {
   status: number;
   code: string;
-  constructor(status: number, code: string, message: string) {
+  terminal?: string;
+  constructor(status: number, code: string, message: string, terminal?: string) {
     super(message);
     this.status = status;
     this.code = code;
+    this.terminal = terminal;
   }
 }
 
@@ -113,7 +115,7 @@ export function sendError(res: http.ServerResponse, e: unknown, onInternal?: (e:
     } catch {}
     return;
   }
-  if (e instanceof HttpError) return sendJson(res, e.status, { error: { code: e.code, message: e.message } });
+  if (e instanceof HttpError) return sendJson(res, e.status, { error: { code: e.code, message: e.message, terminal: e.terminal } });
   onInternal?.(e);
   sendJson(res, 500, { error: { code: "INTERNAL", message: "internal error" } });
 }
