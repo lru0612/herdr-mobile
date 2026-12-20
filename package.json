@@ -1,0 +1,22 @@
+{
+  "name": "herdr-mobile",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "npm run typecheck && npm --prefix web run build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test \"test/*.test.ts\"",
+    "start": "node server/main.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "web-push": "^4.0.0"
+  }
+}

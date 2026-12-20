@@ -1,0 +1,15 @@
+[Unit]
+Description=Herdr Mobile
+
+[Service]
+Type=simple
+WorkingDirectory=%h/herdr-mobile
+EnvironmentFile=-%h/.config/herdr-mobile/env
+# Use the absolute path from `command -v node` if Node is not on the systemd PATH.
+ExecStart=/usr/bin/env node server/main.ts
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=default.target

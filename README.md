@@ -1,0 +1,89 @@
+# Herdr Mobile
+
+在手机浏览器里查看 Herdr 的项目、空间和终端，继续 pi 或 Antigravity CLI（AGY）对话。支持历史搜索、图文消息、任务进度、分支、回退、会话整理和 Web Push。可添加到主屏幕，无需安装手机原生应用。
+
+**这是个人服务器的远程控制界面。** 配对设备能查看会话、输入终端命令，权限相当于运行服务的系统用户。每位使用者应在自己的 Linux 账号下独立部署。不要共享实例、把后端直接暴露到公网或将配对码发给别人。
+
+## 前提
+
+| 依赖 | 用途 |
+|---|---|
+| Linux、Node.js 22.18+、npm | 服务直接执行 `.ts` 源码，使用 `node:sqlite` 和 Unix socket。建议使用最新补丁版 Node 22，开发验证版本为 22.23.1。 |
+| Herdr 的 `hc` 和 herdr-core | 必需，仓库不包含 Herdr。需要同一用户下可用的 `hc connect`（generation 1）、终端和文档 API、`hc attach --observe`。已验证版本为 0.1.23。不要安装同名的其他程序。 |
+| Herdr 桌面端 | 读取 `herdr-app` 文档显示空间、标签页；新建或恢复对话要求桌面已有指向项目绝对路径的空间。独立服务器终端不依赖这些空间。 |
+| pi 和本仓库的 bridge | 仅 pi 功能需要。使用与 `@earendil-works/pi-coding-agent` 兼容的 pi（开发验证版本 1.10.0）。模型和账号由用户自行配置。 |
+| AGY | 仅 AGY 功能需要。适配 CLI 1.5.14，依赖本机 `~/.gemini/antigravity-cli` 记录、Linux `/proc/locks` 和终端界面。图片发送还需 `/dev/shm`，回看使用 `/proc/self/fd`。升级 CLI 后先在测试会话复核。 |
+| 可信 HTTPS 入口 | 手机远程访问需要，配对使用 Secure Cookie。代理需支持 SSE、禁用响应缓冲、允许至少 2 MiB 请求体。systemd、nginx 均可替换。 |
+
+无需额外的数据库服务或特定云平台。原生 Windows、macOS 服务端和与终端隔离的容器环境未验证。AGY 的锁和文件必须在同一主机和进程命名空间内可见。
+
+## 快速启动
+
+下列命令在服务器仓库根目录执行。先检查 `hc` 确实来自 Herdr，并已连接目标 herdr-core。
+
+```sh
+node --version
+hc --version
+hc ls --json >/dev/null
+npm ci
+npm --prefix web ci
+npm run build
+npm test
+# 使用 pi 时执行；只会安装到当前账号的 pi 扩展目录
+bin/install-bridge.sh
+npm start
+```
+
+在另一个终端检查 `curl -fsS http://127.0.0.1:8787/healthz`。`hc: true` 表示请求和事件通道都已连接。`bridges: 0` 表示还没有启用扩展的交互式 pi 连接，并非服务启动失败。已有 pi 请等空闲且没有草稿后手动 `/reload` 一次，或新开会话。AGY 不加载 pi 扩展。
+
+本地试用可用 SSH 转发到电脑的 `localhost`，正式手机访问见下方 HTTPS 配置。不要同时启动多个指向同一个状态目录的服务实例。
+
+## 让项目显示在手机上
+
+项目列表不自动扫描整个主目录。如果已有桌面同步，不要手动替换列表。新用户可以在**首次使用、尚无组织数据**时，创建一个最小的本机项目清单。将示例路径换成已有的项目目录，路径要与 Herdr 空间和会话工作目录一致。
+
+```sh
+node --input-type=module - "$HOME/projects/demo" <<'JS'
+import fs from 'node:fs';
+import path from 'node:path';
+import { STATE_DIR } from './server/config.ts';
+const dir = fs.realpathSync(process.argv[2]);
+if (!fs.statSync(dir).isDirectory()) throw new Error('Expected a project directory');
+const projects = [{ key: `:${dir}`, path: dir, name: path.basename(dir) }];
+fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+fs.writeFileSync(path.join(STATE_DIR, 'org.json'), JSON.stringify({ version: 1, projects }), { flag: 'wx', mode: 0o600 });
+JS
+```
+
+示例不会覆盖已有文件。服务优先读取 herdr-core 的 `pi.org` 文档；不存在时才读取 `org.json`，首次整理会初始化共享文档。连接已有桌面 mod 的机器需要沿用原项目 key。双向同步见 [桌面接入说明](desktop/README.md)。
+
+## 手机访问和部署
+
+1. 在受访问控制的 HTTPS 域名上配置反向代理，可参考 [nginx 示例](deploy/nginx.conf.example)。服务默认只监听 `127.0.0.1:8787`。不要关闭代理认证或直接转发其他未受保护的服务。
+2. 在服务进程环境中设 `HERDR_MOBILE_PUBLIC_HOSTS=mobile.example.com`，替换为实际域名，不带协议、端口、路径。保留客户端 Host。使用示例配置时打开 `https://mobile.example.com/herdr-mobile/`，末尾包含 `/`。
+3. 在服务器的仓库目录执行 `node bin/pair.mjs`，在自己的手机输入一次性配对码（5 分钟有效）。iPhone 使用推送时先把网站添加到主屏幕，从主屏幕打开并配对，再到「设置」开启通知。
+4. 可选：[systemd 用户服务示例](deploy/herdr-mobile.service) 假设仓库位于 `~/herdr-mobile`。按实际目录和 `command -v node` 的绝对路径调整后放入 `~/.config/systemd/user/`。将环境变量写入 `~/.config/herdr-mobile/env`，执行 `systemctl --user daemon-reload` 和 `systemctl --user enable --now herdr-mobile.service`。请先退出手动启动的实例。使用 nvm 时尤其要核对 Node 和 hc 的路径。
+
+| 可选环境变量 | 说明 |
+|---|---|
+| `HERDR_MOBILE_HC` | `hc` 绝对路径，默认先找 `~/.local/bin/hc`，否则从 PATH 找。 |
+| `HERDR_MOBILE_PORT` | 后端端口，默认 `8787`；修改后同步调整代理。 |
+| `HERDR_MOBILE_PUBLIC_HOSTS` | 代理使用的域名，多个用逗号分隔，默认只接受本机。 |
+| `PI_CODING_AGENT_DIR` | 默认 `~/.pi/agent`。服务、pi 和安装脚本须使用一致的目录。 |
+| `HERDR_MOBILE_STATE_DIR` | 默认位于 pi 数据目录下的 `herdr-mobile/`。服务、配对命令、组织命令和扩展必须一致。 |
+| `HERDR_MOBILE_SOCK` | bridge socket，默认在状态目录内。路径过长时可指定较短的私有路径。 |
+| `HERDR_MOBILE_NO_PROXY` | 手机启动 pi 时额外绕过代理的主机名，默认空。 |
+| `HERDR_MOBILE_VAPID_SUBJECT` | 启用 Web Push 时设置为自己的 `mailto:` 联系地址或 HTTPS 地址。推送需允许出站网络。 |
+
+`npm start` 不读取 systemd 环境文件。用命令行运行配对、安装或同步脚本时，请在该终端导出相同的非默认路径变量。
+
+## 使用和迁移注意事项
+
+- 主菜单「终端」打开本设备的独立登录 shell，返回不结束进程。聊天页的终端按钮则直接进入对应会话。命令发送后自动回车。
+- pi 的模型切换、图片、队列、分支和回退需要兼容的 bridge。AGY 使用原生排队；单发图片会附上「请看图。」。结果未确认时先核对原终端。AGY 回退会永久截断之后的记录，请按需先分支。
+- 更换机器时重新安装依赖、配置自己的项目路径和 CLI、安装 bridge 并重新配对。请勿复制他人的会话、账号、密钥、设备授权或待发队列。更新前确认队列为空，再重启手机服务，不需要重启 herdr-core。
+- 依赖锁文件使用 npm 官方源。`npm run build` 做服务端类型检查、前端类型检查和生产构建。静态资源在 `web/dist/`。测试使用模拟数据，不需要真实模型账号。
+
+## 目录与许可
+
+`server/` 是 Node 后端，`web/` 是 React PWA，`bridge/` 是 pi 扩展，`org-core/` 是组织数据操作，`desktop/` 是可选桌面适配，`test/` 包含隔离测试。自托管字体的 OFL 和第三方声明位于 `web/public/`。Herdr、pi 和 AGY 需单独获取并遵守各自的许可。

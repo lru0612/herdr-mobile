@@ -1,0 +1,15 @@
+{
+  "name": "Herdr 手机端",
+  "short_name": "Herdr",
+  "description": "在手机上查看和操作 Herdr 终端、pi 和 AGY 会话",
+  "lang": "zh-CN",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f6f0db",
+  "theme_color": "#f8f3df",
+  "icons": [
+    { "src": "./icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "./apple-touch-icon.png", "sizes": "180x180", "type": "image/png", "purpose": "any" }
+  ]
+}

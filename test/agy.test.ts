@@ -1,0 +1,640 @@
+import test, { type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { agyEditor } from "../server/agy.ts";
+import { Service } from "../server/service.ts";
+import { Api } from "../server/api.ts";
+import { questionMenu, questionsOf, readAnswer } from "../server/agy-questions.ts";
+import { TOOL_TEXT_LIMIT } from "../server/history.ts";
+import { forkFolder } from "./fixtures/fork-org.ts";
+
+const uuid = "18e51992-b9e6-48b0-b146-0c1779aaaaaa";
+const sid = `antigravity:${uuid}`;
+const project = { key: "m:/demo repo", name: "Demo", path: "/demo repo" };
+const line = (step_index: number, type: string, fields: object = {}) =>
+  JSON.stringify({ step_index, type, source: "MODEL", status: "DONE", created_at: "2026-12-15T10:00:00Z", ...fields }) + "\n";
+const user = line(0, "USER_INPUT", { source: "USER_EXPLICIT", content: "<USER_REQUEST>\n请检查\n</USER_REQUEST>\n<ADDITIONAL_METADATA>private</ADDITIONAL_METADATA>" });
+
+function fixture(t: TestContext, content: string) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hm-agy-"));
+  const agyDir = path.join(root, "agy");
+  fs.mkdirSync(agyDir);
+  const db = new DatabaseSync(path.join(agyDir, "conversation_summaries.db"));
+  db.exec(`PRAGMA journal_mode=WAL; CREATE TABLE conversation_summaries (
+    conversation_id TEXT, title TEXT, preview TEXT, workspace_uris TEXT, last_modified_time TEXT, parent_conversation_id TEXT)`);
+  const insert = (id: string, cwd: string, parent: string | null = null) => {
+    db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)").run(id, "会话标题", "", JSON.stringify([pathToFileURL(cwd).href]), "2026-12-15 10:00:00.12+00:00", parent);
+    const dir = path.join(agyDir, "brain", id, ".system_generated", "logs");
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, "transcript_full.jsonl");
+  };
+  const file = insert(uuid, project.path);
+  fs.writeFileSync(file, content);
+  const svc = new Service({ agyDir, stateDir: root, agentDir: root, sessionsDir: path.join(root, "sessions"), bridgeSock: path.join(root, "unused.sock"), hcBin: "/bin/false" });
+  svc.projects = [project];
+  svc.herdr.call = async () => { assert.fail("read-only history must not send terminal commands"); };
+  t.after(() => { svc.stop(); db.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  return { root, svc, file, insert, agyDir };
+}
+
+test("AGY: project-scoped, read-only WAL index and safe fallback to abridged logs", async (t) => {
+  const { svc, insert, file } = fixture(t, user);
+  fs.renameSync(file, path.join(path.dirname(file), "transcript.jsonl"));
+  fs.writeFileSync(insert(uuid.replace(/a+$/, "bbbbbb"), project.path + "/other"), user);
+  fs.writeFileSync(insert(uuid.replace(/a+$/, "cccccc"), project.path, uuid), line(0, "SYSTEM_MESSAGE", { content: "internal" }));
+  fs.symlinkSync(path.join(path.dirname(file), "transcript.jsonl"), insert(uuid.replace(/a+$/, "dddddd"), project.path));
+  await svc.rescan();
+  const rows = svc.tree().projects[0].sessions;
+  assert.deepEqual(rows.map((e) => [e.id, e.kind, e.title]), [[sid, "antigravity", "会话标题"]]);
+  assert.equal(svc.page(sid, null, 15)?.entries.length, 1);
+  assert.equal(svc.page("antigravity:../../outside", null, 15), null);
+  svc.projects = [];
+  await svc.rescan();
+  assert.equal(svc.page(sid, null, 15), null);
+});
+
+test("AGY: search only explicit prompts and final visible text from the newest step version", async (t) => {
+  const { svc, file } = fixture(t, user + line(4, "PLANNER_RESPONSE", { content: "old response" }) +
+    line(1, "SYSTEM_MESSAGE", { content: "private system" }) + line(2, "GENERIC", { content: "private output" }) +
+    line(3, "PLANNER_RESPONSE", { content: "private interim", tool_calls: [{ name: "read_file" }] }) +
+    line(4, "PLANNER_RESPONSE", { content: "缓存策略", thinking: "private reasoning" }) +
+    line(5, "PLANNER_RESPONSE", { status: "RUNNING", content: "private unfinished" }));
+  await svc.rescan();
+  const search = (q: string) => svc.search.find(q, svc.tree().projects);
+  assert.equal((await search("private")).hits.length, 0);
+  assert.equal((await search("old")).hits.length, 0);
+  assert.equal((await search("AGY 缓存")).hits[0].id, sid);
+  assert.equal((await search("检查")).hits[0].role, "user");
+  fs.appendFileSync(file, line(4, "PLANNER_RESPONSE", { content: "新回复" }));
+  await svc.rescan();
+  assert.equal((await search("缓存")).hits.length, 0);
+  assert.equal((await search("新回复")).hits[0].role, "assistant");
+});
+
+test("AGY: read one matching timing header, not embedded, stale or unfinished times", async (t) => {
+  const header = "Created At: 2026-12-15T10:00:00+00:00\nCompleted At: 2026-12-15T10:00:11+00:00\n";
+  const { svc } = fixture(t, user + line(1, "GENERIC", { content: header + header + "ok" }) +
+    line(2, "GENERIC", { content: "log\n" + header }) + line(3, "GENERIC", { content: header, status: "RUNNING" }) +
+    line(4, "GENERIC", { content: header, created_at: "2026-12-15T10:00:03Z" }));
+  await svc.rescan();
+  const rows = svc.page(sid, null, 15)!.entries.filter((e) => e.kind === "toolResult");
+  assert.deepEqual(rows.map((e) => e.durationMs), [11000, undefined, undefined, undefined]);
+  assert.equal(rows[0].text, "ok");
+});
+
+test("AGY: normalize steps by index, pair tool calls across pages, replace partial steps and read full output", async (t) => {
+  const long = "x".repeat(TOOL_TEXT_LIMIT + 50);
+  const response = line(1, "PLANNER_RESPONSE", { model: "demo", content: "**正在检查**", tool_calls: [
+    { name: "read_file", args: { Path: '"/test"' } }, { name: "run_command", args: { CommandLine: "demo" } },
+  ] });
+  const { svc, file } = fixture(t, user + line(2, "GENERIC", { content: "outdated" }) + response +
+    line(3, "SYSTEM_MESSAGE", { content: "internal" }) + line(4, "GENERIC", { status: "RUNNING" }) +
+    line(2, "GENERIC", { content: `Created At: 2026-12-15\n${long}` }) + "bad line\n");
+  await svc.rescan();
+  const latest = svc.page(sid, null, 2)!;
+  assert.equal(latest.hasMore, true);
+  assert.deepEqual(latest.entries.map((e) => e.id), ["s2", "s4"]);
+  const [first, second] = latest.entries;
+  assert.ok(first.kind === "toolResult" && first.toolCallId === "s1:0" && first.truncated && first.text.length === TOOL_TEXT_LIMIT);
+  assert.ok(second.kind === "toolResult" && second.toolCallId === "s1:1" && second.pending);
+  const full = svc.entryFull(sid, "s2");
+  assert.ok(full?.kind === "toolResult" && full.text === long);
+  assert.equal(svc.entryFull(sid, "s3"), null);
+  const [prompt, answer] = svc.page(sid, "s2", 15)!.entries;
+  assert.ok(prompt.kind === "user" && prompt.text === "请检查");
+  assert.ok(answer.kind === "assistant" && answer.blocks[1].type === "toolCall" && answer.blocks[1].args === '{"Path":"/test"}');
+  const finish = Buffer.from(line(4, "GENERIC", { status: "ERROR", error: "失败" }));
+  const split = finish.indexOf("失") + 1;
+  fs.appendFileSync(file, finish.subarray(0, split));
+  assert.deepEqual(svc.page(sid, null, 2), latest);
+  fs.appendFileSync(file, finish.subarray(split));
+  const updated = svc.page(sid, null, 1)!.entries[0];
+  assert.ok(updated.kind === "toolResult" && !updated.pending && updated.isError && updated.text === "失败");
+  fs.writeFileSync(file, line(7, "CHECKPOINT", { content: "summary", input_tokens: 10, cache_read_tokens: 20 }) + line(8, "ERROR_MESSAGE", { error: "timeout" }));
+  const [checkpoint, failed] = svc.page(sid, null, 15)!.entries;
+  assert.ok(checkpoint.kind === "compaction" && checkpoint.tokensBefore === 30);
+  assert.ok(failed.kind === "assistant" && failed.error === "timeout");
+});
+
+test("AGY: resolve only known conversations, keep one row, disallow pi actions and notify focused readers", async (t) => {
+  const { svc, root, file } = fixture(t, user);
+  const terminal = { address: "t7", pid: 7, created_ms: 100, labels: { "pi.harness": "antigravity", "pi.item": sid, "herdr.space": "sp" }, status: { app: "antigravity", state: "working" } };
+  svc.herdr.terminals.set("t7", terminal);
+  svc.herdr.herdrApp.value = { spaces: [{ id: "sp", folder: project.path, tabs: [{ id: "tab", root: { type: "block", id: "a", content: { terminal: "t7" } } }] }] };
+  const dir = path.join(root, "herdr-native-sessions");
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "metadata.json"), JSON.stringify({ aliases: { a: { kind: "antigravity", cwd: project.path, new: sid, incarnation: { address: "m/t7", created_ms: 100, pid: 7 } } } }));
+  await svc.rescan();
+  const tree = svc.tree();
+  assert.equal(tree.projects[0].sessions.length, 1);
+  assert.equal(tree.projects[0].sessions[0].live?.pi, false);
+  assert.equal(tree.spaces[0].tabs[0].panes[0].sessionId, sid);
+  assert.equal(svc.agy!.resolve({ address: "t1", foreground: { argv: ["agy", "--conversation", uuid] } }), sid);
+  assert.equal(svc.agy!.resolve({ ...terminal, labels: {} }), sid);
+  assert.equal(svc.agy!.resolve({ ...terminal, labels: {}, created_ms: 101 }), null);
+  assert.equal(svc.agy!.resolve({ ...terminal, foreground: { argv: ["agy", "--conversation", uuid.replace(/a+$/, "cccccc")] } }), null);
+  const api = new Api(svc, { publicHosts: [], staticDir: path.join(root, "empty") });
+  svc.auth.authenticate = () => ({ id: "local" }) as any;
+  svc.setFocus([sid], []);
+  const seq = svc.hub.seq;
+  fs.appendFileSync(file, line(1, "PLANNER_RESPONSE", { content: "new" }));
+  svc.checkTail(sid);
+  svc.checkTail(sid);
+  assert.deepEqual(svc.hub.replay(seq, null).entries.map((e) => [e.event, e.sessionId]), [["session.reload", sid]]);
+  svc.setFocus([], [sid]);
+  assert.equal(svc.tails.size, 0);
+});
+
+test("AGY: send and stop only through the terminal that holds the conversation, and resume it by uuid", async (t) => {
+  const { svc, root, agyDir, insert } = fixture(t, user);
+  const calls: Array<{ method: string; params: any }> = [];
+  svc.herdr.call = async (method: string, params: any) => {
+    calls.push({ method, params });
+    if (method === "terminal.get") return terminal;
+    return method === "terminal.run" ? { address: "t9" } : method === "terminal.interrupt" ? { outcome: "stopped" } : { started: true };
+  };
+  svc.herdr.herdrApp.value = { spaces: [{ id: "sp", folder: project.path, tabs: [] }] };
+  const presence = path.join(agyDir, "presence");
+  fs.mkdirSync(presence);
+  const lock = path.join(presence, `${uuid}.lock`);
+  fs.writeFileSync(lock, "");
+  const st = fs.statSync(lock);
+  const dev = [(st.dev >> 8) & 4095, (st.dev & 255) | ((st.dev >> 12) & ~255)].map((x) => x.toString(16).padStart(2, "0")).join(":");
+  const locks = path.join(root, "locks");
+  fs.writeFileSync(locks, [
+    "1: POSIX  ADVISORY  WRITE 99999 08:ffff:1 0 EOF",
+    `2: FLOCK  ADVISORY  WRITE 4242 ${dev}:${st.ino} 0 EOF`,
+    `3: FLOCK  ADVISORY  READ  4243 ${dev}:${st.ino} 0 EOF`,
+  ].join("\n") + "\n");
+  svc.agy!.locksFile = locks;
+  assert.equal(svc.agy!.ownerPid(sid), 4242);
+  assert.equal(svc.agy!.ownerPid("antigravity:../../x"), null);
+  const terminal = { address: "t7", state: "live", cwd: project.path, created_ms: 100, labels: { "pi.item": sid }, foreground: { pid: 4242 }, status: { app: "antigravity", state: "idle" } };
+  svc.herdr.terminals.set("t7", terminal);
+  await svc.rescan();
+
+  const sent = await svc.send(sid, "你好", "demo-id2", undefined);
+  assert.deepEqual(sent, { ok: true, via: "agy", started: true });
+  assert.deepEqual(calls.map((c) => [c.method, c.params.terminal, c.params.text]), [["terminal.send", "t7", "你好"]]);
+  // The same id resolves to the first result instead of a second paste.
+  await svc.send(sid, "你好", "demo-id2", undefined);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(await svc.abort(sid), { ok: true, via: "agy", outcome: "stopped" });
+  assert.deepEqual(calls.at(-1), { method: "terminal.interrupt", params: { terminal: "t7", timeout: 5 } });
+
+  calls.length = 0;
+  // After /fork the same process owns a new lock but the launch label has not changed.
+  const child = uuid.replace(/a+$/, "bbbbbb");
+  const transcript = insert(child, project.path);
+  const newLock = path.join(presence, `${child}.lock`);
+  fs.renameSync(lock, newLock);
+  await svc.rescan();
+  assert.equal(svc.agy!.resolve(terminal), null);
+  fs.writeFileSync(transcript, user);
+  await svc.rescan();
+  assert.equal(svc.agy!.resolve(terminal), `antigravity:${child}`);
+  assert.equal(svc.agy!.resolve({ ...terminal, cwd: "/other" }), null);
+  await assert.rejects(svc.send(sid, "old", "demo-old", undefined), /找不到/);
+  fs.renameSync(newLock, lock);
+  await svc.rescan();
+
+  // A shell that took over the terminal, or a stopped conversation, is not the owner.
+  calls.length = 0;
+  svc.herdr.terminals.set("t7", { ...terminal, foreground: { pid: 5555 } });
+  await assert.rejects(svc.send(sid, "again", "demo-id3", undefined), /找不到正在运行这个会话的终端/);
+  assert.deepEqual(calls, []);
+  svc.herdr.terminals.delete("t7");
+  await assert.rejects(svc.abort(sid), /找不到正在运行这个会话的终端/);
+  await assert.rejects(svc.send(sid, "x", "demo-id4", undefined, [photo]), /找不到正在运行这个会话的终端/);
+
+  const resumed = await svc.resume(sid);
+  assert.equal(resumed.address, "t9");
+  const run = calls.at(-1)!;
+  assert.equal(run.method, "terminal.run");
+  const [shell] = run.params.argv;
+  assert.deepEqual(run.params.argv.slice(1), [`-lic`, `agy --conversation ${uuid}; exec ${shell} -l`]);
+  assert.equal(run.params.cwd, project.path);
+  assert.equal(run.params.labels["herdr.space"], "sp");
+  // Same labels as the desktop's harness launch (pi-projects launch()).
+  assert.equal(run.params.labels["pi.harness"], "antigravity");
+  assert.equal(run.params.labels["pi.item"], sid);
+});
+
+const menuRule = "─".repeat(68);
+const png = fs.readFileSync(new URL("../web/public/apple-touch-icon.png", import.meta.url));
+const photo = { type: "image", mimeType: "image/png", data: png.toString("base64") } as const;
+const editor = `${menuRule}\n>\n${menuRule}\n? for shortcuts`;
+const attached = (n: number) => `  ▸ 📎 ${n} media attached  (ctrl+o to expand)\n${editor}`;
+
+test("AGY photos: recognize pending media, not images from completed prompts", () => {
+  assert.equal(agyEditor(`  ▸ 📎 1 image(s) (104 B)  (ctrl+o to expand)\nanswer\n${editor}`), "");
+  assert.equal(agyEditor(attached(2)), null);
+  assert.equal(agyEditor(attached(2), 1), null);
+  assert.equal(agyEditor(attached(2), 2), "");
+  const expanded = `  ▾ 📎 1 Media(s) attached\n  1. file · 104 B · image/png\n  (ctrl+o to collapse)\n${editor}`;
+  assert.equal(agyEditor(expanded), null);
+  assert.equal(agyEditor(expanded, 1), "");
+});
+
+test("AGY photos: verify both steps, clean files, never repeat an uncertain paste", async (t) => {
+  const { svc, root } = fixture(t, user);
+  await svc.rescan();
+  const terminal = { address: "t7", state: "live", created_ms: 71, labels: { "pi.item": sid }, foreground: { pid: 42 }, status: { app: "agy", state: "working" } };
+  svc.herdr.terminals.set("t7", terminal);
+  let owner = 42, screen = editor, switchOwner = false;
+  svc.agy!.ownerPid = () => owner;
+  const files: string[] = [], captions: string[] = [];
+  svc.herdr.pasteMedia = async (address, paths) => {
+    assert.equal(address, "t7");
+    for (const file of paths) {
+      assert.deepEqual(fs.readFileSync(file), png);
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(path.dirname(file)).mode & 0o777, 0o700);
+    }
+    files.push(...paths);
+    screen = attached(paths.length);
+    if (switchOwner) owner++;
+    return { started: false };
+  };
+  svc.herdr.call = async (method, p: any) => {
+    assert.equal(p.terminal, "t7");
+    if (method === "terminal.get") return terminal;
+    if (method === "terminal.read") return { text: screen };
+    assert.equal(method, "terminal.send");
+    assert.equal(p.force, undefined);
+    captions.push(p.text);
+    screen = editor;
+    return { started: true };
+  };
+  const send = (text: string, id = "demo-photos") => svc.send(sid, text, id, undefined, [photo, photo]);
+  await assert.rejects(send("/rewind"), /命令/);
+  screen = editor.replace(">", "> draft");
+  await assert.rejects(send("看图"), /输入框/);
+  screen = attached(1);
+  await assert.rejects(send("看图"), /附件/);
+  screen = editor;
+  terminal.status.state = "blocked";
+  await assert.rejects(send("看图"), /对话框/);
+  assert.equal(files.length, 0);
+  terminal.status.state = "working";
+  const sending = send("看图");
+  await assert.rejects(svc.send(sid, "second", "other-id", undefined), /稍后发送/);
+  assert.equal((await send("看图") as any).pending, true);
+  await sending;
+  await send("看图");
+  terminal.status.state = "idle";
+  await send("", "no-caption");
+  switchOwner = true;
+  await assert.rejects(send("不要发", "changed-id"), /不会自动重发/);
+  assert.equal((await send("不要发", "changed-id") as any).result.uncertain, true);
+  assert.deepEqual(captions, ["看图", "请看图。"]);
+  assert.equal(files.length, 6);
+  assert.ok(files.every((file) => !fs.existsSync(path.dirname(file))));
+  assert.ok(!fs.readFileSync(path.join(root, "sent.json"), "utf8").includes(photo.data));
+});
+
+test("AGY photos: only read the visible user step's own original uploads, including fork history", async (t) => {
+  const { svc, agyDir, file, insert } = fixture(t, user);
+  const dir = path.join(agyDir, "brain", uuid, ".user_uploaded");
+  fs.mkdirSync(dir);
+  const saved = path.join(dir, "uploaded_media_0_1797694993387.png");
+  fs.writeFileSync(saved, png);
+  const link = path.join(dir, "uploaded_media_1797694993399.png");
+  fs.symlinkSync(saved, link);
+  const other = uuid.replace(/a+$/, "bbbbbb");
+  const row = (uri: string) => line(0, "USER_INPUT", { source: "USER_EXPLICIT", content: "提问", media: [{ mime_type: "image/png", uri }] });
+  fs.appendFileSync(file, row(saved));
+  fs.writeFileSync(insert(other, project.path), line(1, "PLANNER_RESPONSE", { content: "ok" }));
+  const branch = `antigravity:${other}`;
+  svc.agy!.recordFork(branch, sid, 1);
+  await svc.rescan();
+  for (const id of [sid, branch]) {
+    const entry = svc.entryFull(id, "s0");
+    assert.ok(entry?.kind === "user" && entry.images === 1 && !JSON.stringify(entry).includes(dir));
+    assert.deepEqual((await svc.userImage(id, "s0", 0))?.bytes, png);
+    assert.equal(await svc.userImage(id, "s0", 1), null);
+  }
+  for (const unsafe of [link, saved.replace(uuid, other), path.join(dir, "other.png"), dir + "/../.user_uploaded/" + path.basename(saved)]) {
+    fs.appendFileSync(file, row(unsafe));
+    assert.equal(await svc.userImage(sid, "s0", 0), null);
+  }
+  fs.appendFileSync(file, line(0, "SYSTEM_MESSAGE", {}));
+  assert.equal(await svc.userImage(sid, "s0", 0), null);
+});
+const questions = [
+  { question: "颜色？", options: ["(Recommended) 暖色", "蓝色"] },
+  { question: "水果？", options: ["橙子", "梨"], is_multi_select: true },
+];
+const firstMenu = ["Question", menuRule, "", "Question 1/2: 颜色？", "", "> 1. (Recommended) 暖色", "  2. 蓝色", "  3. Write-in...",
+  "", "  ↑/↓ Navigate · → Next · enter Select · esc Skip", "esc to cancel    model"].join("\n");
+const secondMenu = ["Question", menuRule, "", "Question 2/2: 水果？", "", "> 1. [x] 橙子", "  2. [ ] 梨", "  3. Write-in...",
+  "", "  ↑/↓ Navigate · ← Back · space Toggle · enter Submit All · esc Skip", "esc to cancel"].join("\n");
+
+test("AGY questions: check all wrapped labels, selection mode and empty write-in; reject invalid answers", () => {
+  const parsed = questionsOf(JSON.stringify(questions))!;
+  assert.equal(questionsOf([{ question: "bad", options: [1, 2] }]), undefined);
+  const wrapped = firstMenu.replace("颜色", "颜\n色").replace(" 暖色", "\n暖色");
+  assert.deepEqual(questionMenu(wrapped, parsed), { index: 0, cursor: 0, checked: [], writing: false });
+  for (const s of [firstMenu.replace("蓝色", "蓝…"), firstMenu.replace("1/2", "1/3"), firstMenu.replace("  2.", "> 2."),
+    firstMenu.replace("enter Select", "enter Confirm"), secondMenu.replace("[x] ", ""), "Permission required"]) {
+    assert.equal(questionMenu(s, parsed), null);
+  }
+  const writeIn = secondMenu.replace("> 1.", "  1.").replace("  3.", "> 3.").replace("enter Submit All", "enter Write-in");
+  assert.equal(questionMenu(writeIn, parsed)?.cursor, 2);
+  const writing = writeIn.replace(/  ↑.*Skip/, "  Your answer:\n\n\n  enter Submit All · esc Back");
+  assert.equal(questionMenu(writing, parsed)?.writing, true);
+  assert.equal(questionMenu(writing.replace("Your answer:", "Your answer:\n  已有草稿"), parsed), null);
+  for (const selection of [[], [0, 0], [1, 0], [-1], [2], [1.5], ["1"]]) assert.throws(() => readAnswer(parsed[0], selection, ""));
+  assert.throws(() => readAnswer(parsed[0], [1], "另填"));
+  assert.throws(() => readAnswer(parsed[1], [], "a\nb"));
+  assert.deepEqual(readAnswer(parsed[1], [1], " 苹果 "), { selected: [1], text: "苹果" });
+});
+
+test("AGY questions: answer only a matching live dialog, never replay a submitted or desktop answer", async (t) => {
+  const { svc, file } = fixture(t, user + line(1, "PLANNER_RESPONSE", { tool_calls: [{ name: "ask_question", args: { questions } }] }));
+  await svc.rescan();
+  const terminal = { address: "test", state: "live", labels: { "pi.item": sid }, foreground: { pid: 42 }, status: { app: "antigravity", state: "blocked" } };
+  svc.herdr.terminals.set("test", terminal);
+  let owner = 42, screen = firstMenu;
+  svc.agy!.ownerPid = () => owner;
+  const sent: string[][] = [];
+  svc.herdr.call = async (method, p: any) => {
+    assert.equal(p.terminal, "test");
+    if (method === "terminal.get") return terminal;
+    if (method === "terminal.read") return { text: screen };
+    assert.equal(method, "terminal.keys");
+    sent.push(p.keys);
+    if (p.keys[0] === "down") screen = firstMenu.replace("> 1.", "  1.").replace("  2.", "> 2.");
+    else if (p.keys[0] === "space") screen = secondMenu.replace("> 1. [x]", "  1. [ ]").replace("  2. [ ]", "> 2. [x]");
+    else if (screen.includes("1/2")) screen = secondMenu;
+    else fs.appendFileSync(file, line(2, "GENERIC", { content: "A1: 蓝色\nA2: 梨" }));
+    return {};
+  };
+  const get = async () => { const p = await svc.agyQuestion(sid); assert.ok("token" in p); return p; };
+  const first = await get();
+  assert.equal(first.index, 0);
+  const answer = (token: string) => svc.agyQuestion(sid, { token, selected: [1], text: "" });
+  screen = firstMenu.replace("蓝色", "绿色");
+  await assert.rejects(answer(first.token), /变化/);
+  screen = firstMenu;
+  owner = 43;
+  await assert.rejects(answer(first.token), /终端/);
+  owner = 42;
+  assert.deepEqual(sent, []);
+  const advancing = answer(first.token);
+  await assert.rejects(answer(first.token), /稍候/);
+  assert.deepEqual(await advancing, { done: false });
+  await assert.rejects(answer(first.token), /变化/);
+  const second = await get();
+  assert.deepEqual(second.checked, [0]);
+  assert.deepEqual(await answer(second.token), { done: true });
+  assert.deepEqual(sent, [["down"], ["enter"], ["space", "down", "space"], ["enter"]]);
+  await assert.rejects(answer(second.token), /没有可/);
+  const entry = svc.entryFull(sid, "s1");
+  assert.ok(entry?.kind === "assistant" && entry.blocks[0].type === "toolCall" && entry.blocks[0].questions?.length === 2);
+  assert.equal(sent.length, 4);
+});
+
+test("AGY questions: write-in can only paste into the verified empty native editor", async (t) => {
+  const { svc, file } = fixture(t, user + line(1, "PLANNER_RESPONSE", { tool_calls: [{ name: "ask_question", args: { questions } }] }));
+  await svc.rescan();
+  const terminal = { address: "t", state: "live", labels: { "pi.item": sid }, foreground: { pid: 42 }, status: { app: "antigravity", state: "blocked" } };
+  svc.herdr.terminals.set("t", terminal);
+  svc.agy!.ownerPid = () => 42;
+  let screen = secondMenu;
+  const pasted: string[] = [];
+  svc.herdr.call = async (method, p: any) => {
+    if (method === "terminal.get") return terminal;
+    if (method === "terminal.read") return { text: screen };
+    if (method === "terminal.keys") {
+      if (p.keys[0] === "enter") screen = screen.replace(/  ↑.*Skip/, "  Your answer:\n\n  enter Submit All · esc Back");
+      else {
+        assert.deepEqual(p.keys, ["down", "down"]);
+        screen = secondMenu.replace("> 1.", "  1.").replace("  3.", "> 3.").replace("enter Submit All", "enter Write-in");
+      }
+      return {};
+    }
+    assert.equal(method, "terminal.send");
+    assert.equal(p.force, true);
+    assert.match(screen, /Your answer:/);
+    pasted.push(p.text);
+    fs.appendFileSync(file, line(2, "GENERIC", { content: "A1: 蓝色\nA2: 橙子, 苹果" }));
+    return {};
+  };
+  const current = await svc.agyQuestion(sid);
+  assert.ok("token" in current);
+  const reply = { token: current.token, selected: [0], text: "苹果" };
+  assert.deepEqual(await svc.agyQuestion(sid, reply), { done: true });
+  assert.deepEqual(pasted, ["苹果"]);
+  await assert.rejects(svc.agyQuestion(sid, reply), /没有可/);
+});
+
+test("AGY questions: a preceding parallel result advances to the next call only when complete", async (t) => {
+  const { svc, file } = fixture(t, user + line(1, "PLANNER_RESPONSE", { tool_calls: [
+    { name: "read_file" }, { name: "ask_question", args: { questions } },
+  ] }));
+  await svc.rescan();
+  const pending = () => svc.agy!.pendingQuestion(sid)?.id;
+  assert.equal(pending(), undefined);
+  fs.appendFileSync(file, line(3, "GENERIC", { status: "RUNNING" }));
+  assert.equal(pending(), undefined);
+  fs.appendFileSync(file, line(3, "GENERIC", { content: "ok" }));
+  assert.equal(pending(), "s1:1");
+  fs.appendFileSync(file, line(4, "GENERIC", { status: "RUNNING" }));
+  assert.equal(pending(), "s1:1");
+  assert.ok(svc.agy!.recentResult(sid, "s1:1")?.pending);
+  fs.appendFileSync(file, line(4, "GENERIC", { content: "A1: test" }));
+  assert.equal(pending(), undefined);
+  assert.equal(svc.agy!.recentResult(sid, "s1:1")?.text, "A1: test");
+});
+
+test("AGY suffix index: pair across appends, hidden replacements, gaps and out-of-order writes", async (t) => {
+  const call = (index: number, ...names: string[]) => line(index, "PLANNER_RESPONSE", { tool_calls: names.map((name) => ({ name })) });
+  const { svc, file } = fixture(t, user + call(2, "read", "edit") + line(4, "GENERIC", { content: "first" }));
+  await svc.rescan();
+  const pairs = () => svc.page(sid, null, 20)!.entries.flatMap((e) => e.kind === "toolResult" ? [[e.id, e.toolCallId, e.toolName]] : []);
+  assert.deepEqual(pairs(), [["s4", "s2:0", "read"]]);
+  fs.appendFileSync(file, line(9, "GENERIC", { content: "second" }));
+  assert.equal(svc.agy!.recentResult(sid, "s2:1")?.text, "second");
+  assert.deepEqual(pairs(), [["s4", "s2:0", "read"], ["s9", "s2:1", "edit"]]);
+  fs.appendFileSync(file, line(4, "SYSTEM_MESSAGE") + call(2, "search"));
+  assert.deepEqual(pairs(), [["s9", "s2:0", "search"]]);
+  assert.equal(svc.entryFull(sid, "s4"), null);
+  assert.equal(svc.entryFull(sid, "s09"), null);
+  assert.deepEqual(svc.page(sid, "s4", 3)?.entries, []);
+  fs.appendFileSync(file, line(8, "CHECKPOINT") + line(5, "GENERIC") + call(2, "old") + call(2, "new"));
+  assert.deepEqual(pairs(), [["s5", "s2:0", "new"], ["s9", "s9", "工具输出"]]);
+  assert.deepEqual(svc.page(sid, "s8", 2)?.entries.map((e) => e.id), ["s2", "s5"]);
+  fs.appendFileSync(file, line(8, "SYSTEM_MESSAGE") + line(5, "SYSTEM_MESSAGE"));
+  assert.deepEqual(pairs(), [["s9", "s2:0", "new"]]);
+});
+
+test("AGY fork overlays cannot contaminate tool pairing in a sibling or the source", async (t) => {
+  const call = (name: string) => line(1, "PLANNER_RESPONSE", { tool_calls: [{ name }] });
+  const { svc, insert } = fixture(t, user + call("parent") + line(2, "GENERIC", { content: "result" }));
+  const a = uuid.replace(/a+$/, "bbbbbb"), b = uuid.replace(/a+$/, "cccccc");
+  fs.writeFileSync(insert(a, project.path), call("child"));
+  fs.writeFileSync(insert(b, project.path), line(3, "PLANNER_RESPONSE", { content: "later" }));
+  for (const id of [a, b]) svc.agy!.recordFork(`antigravity:${id}`, sid, 3);
+  await svc.rescan();
+  for (const id of [uuid, a, b, a, uuid]) {
+    const result = svc.entryFull(`antigravity:${id}`, "s2");
+    assert.ok(result?.kind === "toolResult");
+    assert.equal(result.toolName, id === a ? "child" : "parent");
+  }
+});
+
+test("AGY: rewind can change the stored trajectory without truncating the transcript", async (t) => {
+  const { svc, agyDir } = fixture(t, user + line(1, "PLANNER_RESPONSE", { content: "原回复" }) +
+    line(2, "USER_INPUT", { source: "USER_EXPLICIT", content: "回退目标" }) + line(3, "PLANNER_RESPONSE", { content: "旧尾部" }));
+  fs.mkdirSync(path.join(agyDir, "conversations"));
+  const db = new DatabaseSync(path.join(agyDir, "conversations", `${uuid}.db`));
+  t.after(() => db.close());
+  db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY); INSERT INTO steps VALUES (0),(1),(2),(3)");
+  await svc.rescan();
+  svc.setFocus([sid], []);
+  const seq = svc.hub.seq;
+  assert.equal(svc.page(sid, null, 15)?.leafId, "s3");
+  assert.equal((await svc.search.find("旧尾部", svc.tree().projects)).hits.length, 1);
+  db.exec("DELETE FROM steps WHERE idx >= 2");
+  svc.checkTail(sid);
+  assert.equal(svc.page(sid, null, 15)?.leafId, "s1");
+  await svc.rescan();
+  assert.equal(svc.entryFull(sid, "s2"), null);
+  assert.equal((await svc.search.find("旧尾部", svc.tree().projects)).hits.length, 0);
+  assert.ok(svc.hub.replay(seq, null).entries.some((e) => e.event === "session.reload"));
+  svc.setFocus([], [sid]);
+});
+
+test("AGY: rewind and fork from the phone pick a prompt only after the rows on screen match", async (t) => {
+  const ask = (i: number, text: string) => line(i, "USER_INPUT", { source: "USER_EXPLICIT", content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` });
+  const long = "第二个问题：请把整个移动端的分支与回退流程重新梳理一遍，并给出可以直接执行的步骤。".repeat(4);
+  const { svc, root, agyDir, insert } = fixture(t, ask(0, "第一个问题") + line(1, "PLANNER_RESPONSE", { content: "答一" }) +
+    ask(2, long) + line(3, "PLANNER_RESPONSE", { content: "答二" }) + ask(4, "第三个") + line(5, "PLANNER_RESPONSE", { content: "答三" }));
+  const convs = path.join(agyDir, "conversations");
+  const presence = path.join(agyDir, "presence");
+  fs.mkdirSync(convs);
+  fs.mkdirSync(presence);
+  const dbs: DatabaseSync[] = [];
+  t.after(() => { for (const d of dbs) d.close(); });
+  const open = (id: string, n: number) => {
+    const d = new DatabaseSync(path.join(convs, `${id}.db`));
+    dbs.push(d);
+    d.exec("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY)");
+    for (let i = 0; i < n; i++) d.exec(`INSERT INTO steps VALUES (${i})`);
+    return d;
+  };
+  // A scripted AGY: an input box, the /rewind picker, and /fork moving the lock to a new conversation.
+  const child = uuid.replace(/a+$/, "cccccc");
+  const agy = { id: uuid, db: open(uuid, 6), menu: -1, editor: "", extra: false };
+  const locks = path.join(root, "locks");
+  const hold = (id: string) => {
+    const lock = path.join(presence, `${id}.lock`);
+    fs.writeFileSync(lock, "");
+    const st = fs.statSync(lock);
+    const dev = [(st.dev >> 8) & 4095, (st.dev & 255) | ((st.dev >> 12) & ~255)].map((x) => x.toString(16).padStart(2, "0")).join(":");
+    fs.writeFileSync(locks, `1: FLOCK  ADVISORY  WRITE 4242 ${dev}:${st.ino} 0 EOF\n`);
+  };
+  hold(uuid);
+  svc.agy!.locksFile = locks;
+  const prompts = ["第一个问题", long, "第三个"];
+  const rule = "─".repeat(80);
+  const rows = () => [...(agy.extra ? ["系统补充的提问"] : []), ...prompts.slice(0, agy.db.prepare("SELECT count(*) AS n FROM steps").get()!.n as number / 2), "(current)"];
+  const screen = () => {
+    const box = [rule, `> ${agy.editor}`.trimEnd(), rule, "? for shortcuts"];
+    if (agy.menu < 0) return ["> 第一个问题", "", ...box].join("\n");
+    return [...box.slice(0, 3), "Rewind Conversation", "", ...rows().flatMap((r, i) => [`${i === agy.menu ? ">" : " "} ${r.slice(0, 60)}`, "    (just now)", ""]),
+      "Keyboard: ↑/↓ Navigate  enter Select  esc Cancel"].join("\n");
+  };
+  const terminal = { address: "t7", state: "live", cwd: project.path, created_ms: 1, labels: { "pi.item": sid }, foreground: { pid: 4242 }, status: { app: "antigravity", state: "done" } };
+  const sent: string[] = [];
+  let typed = "";
+  svc.herdr.call = async (method: string, p: any) => {
+    assert.equal(p.terminal, "t7");
+    if (method === "terminal.get") return terminal;
+    if (method === "terminal.read") return { text: screen() };
+    assert.equal(method, "terminal.keys");
+    for (const key of p.keys) {
+      if (key.length === 1) {
+        typed += key;
+        continue;
+      }
+      sent.push(key === "enter" && typed ? typed : key);
+      if (typed === "/rewind") agy.menu = rows().length - 1;
+      if (typed === "/fork") {
+        fs.copyFileSync(path.join(convs, `${uuid}.db`), path.join(convs, `${child}.db`));
+        agy.db = open(child, 0);
+        agy.id = child;
+        insert(child, project.path);
+        fs.rmSync(path.join(presence, `${uuid}.lock`));
+        hold(child);
+      }
+      if (typed) {
+        typed = "";
+        continue;
+      }
+      if (key === "up") agy.menu--;
+      if (key === "esc") agy.menu = -1;
+      if (key === "ctrl+u") agy.editor = "";
+      if (key === "enter") {
+        const picked = agy.menu - (agy.extra ? 1 : 0);
+        agy.editor = prompts[picked];
+        agy.db.exec(`DELETE FROM steps WHERE idx >= ${picked * 2}`);
+        agy.menu = -1;
+      }
+    }
+    return {};
+  };
+  svc.herdr.terminals.set("t7", terminal);
+  await svc.rescan();
+  const folder = await forkFolder(svc, sid);
+  const leaf = () => svc.page(sid, null, 1)!.leafId!;
+  const turns = svc.turns(sid)!;
+  assert.deepEqual(turns.map((x) => [x.id, x.text.length]), [["s0", 5], ["s2", 160], ["s4", 3]]);
+
+  // A draft in AGY's box or a list that differs from the log stops before Enter.
+  agy.editor = "半句草稿";
+  await assert.rejects(svc.branch(sid, "s5", leaf(), "rewind", true), /输入框/);
+  agy.editor = "";
+  agy.extra = true;
+  await assert.rejects(svc.branch(sid, "s4", leaf(), "rewind", false), /对不上/);
+  assert.deepEqual(sent, ["/rewind", "up", "esc"]);
+  assert.equal(svc.agy!.stepEnd(sid), 6);
+  agy.extra = false;
+
+  // Undo the last turn: the prompt comes back as the phone's draft, AGY's box is emptied.
+  sent.length = 0;
+  assert.deepEqual(await svc.branch(sid, "s5", leaf(), "rewind", true), { ok: true, draft: "第三个" });
+  assert.deepEqual(sent, ["/rewind", "up", "enter", "ctrl+u"]);
+  assert.equal(leaf(), "s3");
+  await assert.rejects(svc.branch(sid, "s3", leaf(), "rewind", false), /最新/);
+
+  // Branch before the long prompt: the new conversation inherits the log up to it.
+  sent.length = 0;
+  const fork = await svc.branch(sid, "s2", leaf(), "fork", false);
+  assert.deepEqual(fork, { ok: true, draft: long, sessionId: `antigravity:${child}` });
+  assert.deepEqual(sent, ["/fork", "/rewind", "up", "enter", "ctrl+u"]);
+  assert.equal(svc.agy!.stepEnd(sid), 4);
+  assert.deepEqual(svc.page(fork.sessionId!, null, 15)!.entries.map((e) => e.id), ["s0", "s1"]);
+  assert.equal(svc.agy!.resolve(terminal), fork.sessionId);
+  assert.deepEqual(folder(), [fork.sessionId, sid]);
+  await svc.rescan();
+  assert.deepEqual(folder(), [fork.sessionId, sid]);
+  assert.ok(fs.readFileSync(path.join(root, "agy-forks.json"), "utf8").includes(child));
+});
+
+test("AGY: a stopped turn reads as aborted, without a duplicate API error step", async (t) => {
+  const { svc, file } = fixture(t, user);
+  const stopped = line(2, "ERROR_MESSAGE", { content: "API error (attempt 1): context canceled by user" });
+  const response = line(1, "PLANNER_RESPONSE", { status: "ERROR", error: "context canceled by user", content: "" });
+  const real = line(4, "ERROR_MESSAGE", { status: "ERROR", error: "timeout" });
+  const again = line(3, "PLANNER_RESPONSE", { status: "ERROR", error: "context canceled by user", content: "部分回复" });
+  fs.writeFileSync(file, user + response + stopped + again + real);
+  await svc.rescan();
+  const entries = svc.page(sid, null, 15)!.entries.filter((e) => e.kind === "assistant");
+  assert.deepEqual(entries.map((e) => [e.id, e.stopReason, e.error]), [["s1", "aborted", null], ["s3", "aborted", null], ["s4", "error", "timeout"]]);
+});
