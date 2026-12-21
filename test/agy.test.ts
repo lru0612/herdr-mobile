@@ -153,10 +153,13 @@ test("AGY: resolve only known conversations, keep one row, disallow pi actions a
 test("AGY: send and stop only through the terminal that holds the conversation, and resume it by uuid", async (t) => {
   const { svc, root, agyDir, insert } = fixture(t, user);
   const calls: Array<{ method: string; params: any }> = [];
+  const box = (draft: string) => ["─".repeat(80), `> ${draft}`.trimEnd(), "─".repeat(80), "? for shortcuts"].join("\n");
+  let screen = box(""), started = true;
   svc.herdr.call = async (method: string, params: any) => {
     calls.push({ method, params });
     if (method === "terminal.get") return terminal;
-    return method === "terminal.run" ? { address: "t9" } : method === "terminal.interrupt" ? { outcome: "stopped" } : { started: true };
+    if (method === "terminal.read") return { text: screen };
+    return method === "terminal.run" ? { address: "t9" } : method === "terminal.interrupt" ? { outcome: "stopped" } : { started };
   };
   svc.herdr.herdrApp.value = { spaces: [{ id: "sp", folder: project.path, tabs: [] }] };
   const presence = path.join(agyDir, "presence");
@@ -180,12 +183,31 @@ test("AGY: send and stop only through the terminal that holds the conversation, 
 
   const sent = await svc.send(sid, "你好", "demo-id2", undefined);
   assert.deepEqual(sent, { ok: true, via: "agy", started: true });
-  assert.deepEqual(calls.map((c) => [c.method, c.params.terminal, c.params.text]), [["terminal.send", "t7", "你好"]]);
+  assert.deepEqual(calls.map((c) => [c.method, c.params.terminal, c.params.text]), [["terminal.read", "t7", undefined], ["terminal.send", "t7", "你好"]]);
   // The same id resolves to the first result instead of a second paste.
   await svc.send(sid, "你好", "demo-id2", undefined);
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   assert.deepEqual(await svc.abort(sid), { ok: true, via: "agy", outcome: "stopped" });
   assert.deepEqual(calls.at(-1), { method: "terminal.interrupt", params: { terminal: "t7", timeout: 5 } });
+
+  // An open rewind picker swallows typed text and Enter picks a row: refuse before pasting.
+  calls.length = 0;
+  screen = `${box("")}\nRewind Conversation\n  你好\n    (just now)\n> (current)\n  [2-2 of 2 items]\nKeyboard: ↑/↓ Navigate  enter Select  esc Cancel`;
+  await assert.rejects(svc.send(sid, "菜单", "demo-menu", undefined), { code: "AGY_INPUT" });
+  assert.ok(!calls.some((c) => c.method === "terminal.send"));
+  // Nothing began and AGY's box is empty: say so, keep the text, and let the same id retry.
+  screen = box("");
+  started = false;
+  await assert.rejects(svc.send(sid, "丢了", "demo-lost", undefined), { code: "NOT_SENT" });
+  started = true;
+  assert.deepEqual(await svc.send(sid, "丢了", "demo-lost", undefined), { ok: true, via: "agy", started: true });
+  // The text may sit in AGY's box: neither confirm nor invite a second paste.
+  started = false;
+  screen = box("卡住");
+  await assert.rejects(svc.send(sid, "卡住", "demo-stuck", undefined), { code: "UNCERTAIN" });
+  assert.equal((await svc.send(sid, "卡住", "demo-stuck", undefined)).result?.uncertain, true);
+  started = true;
+  screen = box("");
 
   calls.length = 0;
   // After /fork the same process owns a new lock but the launch label has not changed.
@@ -730,7 +752,7 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
   };
   // In-place rewind operates on the parent. Fork must use a second CLI with a separate lock.
   const child = uuid.replace(/a+$/, "cccccc");
-  const agy = { id: uuid, db: open(uuid, 6), menu: -1, editor: "", extra: false };
+  const agy = { id: uuid, db: open(uuid, 6), menu: -1, editor: "", extra: false, scroll: false, garbled: false };
   const locks = path.join(root, "locks");
   const hold = (id: string) => {
     const lock = path.join(presence, `${id}.lock`);
@@ -749,6 +771,7 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
     const box = [rule, `> ${agy.editor}`.trimEnd(), rule, "? for shortcuts    Gemini 4 Carbon · high"];
     if (agy.menu < 0) return ["> 第一个问题", "", ...box].join("\n");
     return [...box.slice(0, 3), "Rewind Conversation", "", ...rows().flatMap((r, i) => [`${i === agy.menu ? ">" : " "} ${r.slice(0, 60)}`, "    (just now)", ""]),
+      ...(agy.scroll ? [`  [1-${rows().length} of ${rows().length + 4} items]`] : []), ...(agy.garbled ? ["> ?"] : []),
       "Keyboard: ↑/↓ Navigate  enter Select  esc Cancel"].join("\n");
   };
   const terminal = { address: "t7", state: "live", cwd: project.path, created_ms: 1, labels: { "pi.item": sid }, foreground: { pid: 4242 }, status: { app: "antigravity", state: "done" } };
@@ -836,6 +859,15 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
   assert.deepEqual(sent, ["/rewind", "up", "esc"]);
   assert.equal(svc.agy!.stepEnd(sid), 6);
   agy.extra = false;
+  // A picker the phone cannot read is closed, never left open to swallow the next message.
+  sent.length = 0;
+  agy.garbled = true;
+  await assert.rejects(svc.branch(sid, "s5", leaf(), "rewind", true), { code: "AGY_MISMATCH", message: /已关闭/ });
+  assert.deepEqual(sent, ["/rewind", "esc"]);
+  assert.equal(agy.menu, -1);
+  agy.garbled = false;
+  // From here on the picker scrolls like a long conversation and shows its position row.
+  agy.scroll = true;
 
   // Undo the last turn: the prompt comes back as the phone's draft, AGY's box is emptied.
   sent.length = 0;

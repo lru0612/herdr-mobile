@@ -8,7 +8,7 @@ import { HerdrState, type Terminal } from "./herdr.ts";
 import { BridgeServer, type BridgeConn } from "./bridges.ts";
 import { Hub } from "./hub.ts";
 import { LiveState } from "./live-state.ts";
-import { AgyIndex, agyEditor, agyQueue, isAgy, menuMatches, rewindMenu } from "./agy.ts";
+import { AgyIndex, agyEditor, agyQueue, isAgy, menuMatches, rewindMenu, rewindOpen } from "./agy.ts";
 import { currentAgyModel, forkOffer, listAgyModels, modelCompletion, modelConfirmed, modelPrompt } from "./agy-models.ts";
 import { planAnswer, questionMenu } from "./agy-questions.ts";
 import { ContentSearch } from "./content-search.ts";
@@ -726,7 +726,7 @@ export class Service {
     const pid = await this.agyOwner(address, sessionId, expectedPid);
     const screen = await this.screen(address);
     const editor = agyEditor(screen);
-    if (rewindMenu(screen) || editor === null || editor !== "") {
+    if (rewindOpen(screen) || editor === null || editor !== "") {
       throw new HttpError(409, "AGY_INPUT", editor === null ? "没认出 AGY 的输入框，请查看终端后重试" : "AGY 输入框有文字或菜单未关，请先在终端处理");
     }
     return pid;
@@ -739,19 +739,27 @@ export class Service {
       await this.agyOwner(address, id, pid);
       await this.keys(address, keys);
     };
+    // Never leave the picker open: it would swallow the next message typed into AGY.
+    const close = async () => {
+      if (!rewindOpen(await this.screen(address))) return false;
+      await press(["esc"]);
+      return true;
+    };
     await this.command(address, "/rewind");
     if (!await this.waitScreen(address, (s) => rewindMenu(s)?.at(-1)?.selected, 4000)) {
+      if (await close()) throw new HttpError(409, "AGY_MISMATCH", "没认出 AGY 的回退列表，已关闭，没有回退");
       throw new HttpError(504, "AGY_REWIND", "AGY 没有打开回退列表，请查看终端");
     }
     await press(Array(prompts.length - target).fill("up"));
     const menu = await this.waitScreen(address, (s) => { const m = rewindMenu(s); return m && !m.at(-1)!.selected ? m : null; }, 3000);
     if (!menu || !menuMatches(menu, prompts.map((p) => p.text), target)) {
-      if (menu) await press(["esc"]);
+      await close();
       throw new HttpError(409, "AGY_MISMATCH", "AGY 的回退列表和手机记录对不上，已取消");
     }
     await this.agyOwner(address, id, pid);
     if (JSON.stringify(rewindMenu(await this.screen(address))) !== JSON.stringify(menu) || this.agy!.ownerPid(id) !== pid) {
-      throw new HttpError(409, "AGY_MISMATCH", "AGY 的回退列表已经变化，请检查终端");
+      await close();
+      throw new HttpError(409, "AGY_MISMATCH", "AGY 的回退列表已经变化，已取消");
     }
     await this.keys(address, ["enter"]);
     const step = Number(prompts[target].id.slice(1));
@@ -967,12 +975,10 @@ export class Service {
   }
 
   /** Type into a terminal and hold the result under the send's id, once. */
-  private async typeInto(key: string, address: string, text: string, via: "terminal" | "agy") {
+  private async typeInto(key: string, address: string, text: string, via: "terminal" | "agy", landed?: (r: any) => Promise<"yes" | "no" | "unsure">) {
+    let r: any;
     try {
-      const r = await this.herdr.call("terminal.send", { terminal: address, text }, 90_000);
-      const result = { via, started: r?.started ?? null };
-      this.dedupe.finish(key, result);
-      return { ok: true, ...result };
+      r = await this.herdr.call("terminal.send", { terminal: address, text }, 90_000);
     } catch (e) {
       const err = e as any;
       if (terminalRefused(err)) {
@@ -982,6 +988,18 @@ export class Service {
       this.dedupe.finish(key, { via, uncertain: true });
       throw new HttpError(504, "UNCERTAIN", "发送结果不确定，请看会话里有没有这条消息");
     }
+    const verdict = landed ? await landed(r).catch(() => "unsure" as const) : "yes";
+    if (verdict === "no") {
+      this.dedupe.forget(key);
+      throw new HttpError(409, "NOT_SENT", "AGY 没有收到这条消息，文字已保留，可以重发");
+    }
+    if (verdict === "unsure") {
+      this.dedupe.finish(key, { via, uncertain: true });
+      throw new HttpError(504, "UNCERTAIN", "未确认 AGY 收到，请先看终端输入框和会话记录");
+    }
+    const result = { via, started: r?.started ?? null };
+    this.dedupe.finish(key, result);
+    return { ok: true, ...result };
   }
 
   /** The live terminal that really runs this Antigravity conversation, or a refusal. */
@@ -1085,9 +1103,22 @@ export class Service {
     if ((images.length || steer) && /^\s*[!/]/.test(text)) throw new HttpError(400, "AGY_CAPTION", "图片说明或插话不能以命令开头");
     if (steer && /[\x00-\x1f\x7f]/.test(text.trim())) throw new HttpError(400, "AGY_STEER", "AGY 会折叠多行内容，插话请用单行文字或改为排队");
     this.navigating.add(sessionId);
-    this.dedupe.begin(key, sessionId);
     try {
-      if (!images.length && !steer) return await this.typeInto(key, address, text, "agy");
+      if (!images.length && !steer) {
+        const screen = await this.screen(address);
+        if (rewindOpen(screen) || agyEditor(screen) === null) {
+          throw new HttpError(409, "AGY_INPUT", "AGY 的输入框没有就绪（可能开着菜单或附件），文字已保留，请先查看终端");
+        }
+        const before = this.agy!.stepEnd(sessionId) ?? -1;
+        this.dedupe.begin(key, sessionId);
+        // AGY writes a step for every prompt it takes. hc reports started:false when nothing began.
+        return await this.typeInto(key, address, text, "agy", async (r) => {
+          if (r?.started !== false) return "yes";
+          if (await this.waitScreen(address, () => (this.agy!.stepEnd(sessionId) ?? -1) > before, 2000)) return "yes";
+          return agyEditor(await this.screen(address)) === "" ? "no" : "unsure";
+        });
+      }
+      this.dedupe.begin(key, sessionId);
       return await this.agyCompose(sessionId, key, address, text.trim() || "请看图。", images, steer);
     } finally { this.navigating.delete(sessionId); }
   }
@@ -1103,7 +1134,7 @@ export class Service {
         throw new HttpError(409, "AGY_BUSY", "请确认本机 AGY 正在此会话中且没有等待确认的对话框");
       }
       const screen = await this.screen(address);
-      if (rewindMenu(screen) || agyEditor(screen, media) !== "" || this.agy?.ownerPid(sid) !== pid) {
+      if (rewindOpen(screen) || agyEditor(screen, media) !== "" || this.agy?.ownerPid(sid) !== pid) {
         throw new HttpError(409, "AGY_INPUT", "请确认 AGY 会话、输入框、附件和菜单状态后再发送");
       }
       if (steer) {

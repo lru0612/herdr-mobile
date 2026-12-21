@@ -297,13 +297,26 @@ function readEntry(fd: number, ref: Ref, full = false): Entry | null {
 export type MenuItem = { text: string; selected: boolean };
 
 /** Items of AGY's /rewind picker on screen, or null when it is not open. */
-export function rewindMenu(screen: string): MenuItem[] | null {
+function rewindBounds(screen: string) {
   const lines = screen.split("\n").map((l) => l.trimEnd());
   const head = lines.findLastIndex((l) => l.trim() === "Rewind Conversation");
   const end = lines.findIndex((l, i) => i > head && l.startsWith("Keyboard:"));
+  return { lines, head, end };
+}
+
+/** AGY's rewind picker is open, even when its rows are not understood. It swallows typed text. */
+export function rewindOpen(screen: string) {
+  const { head, end } = rewindBounds(screen);
+  return head >= 0 && end >= 0;
+}
+
+export function rewindMenu(screen: string): MenuItem[] | null {
+  const { lines, head, end } = rewindBounds(screen);
   if (head < 0 || end < 0) return null;
   const items: MenuItem[] = [];
   for (const l of lines.slice(head + 1, end)) {
+    // A list taller than the panel adds its scroll position, e.g. "[4-31 of 31 items]".
+    if (/^\s*\[\d+-\d+ of \d+ items\]$/.test(l)) continue;
     const m = /^(> |  )(\S.*)$/.exec(l);
     if (m) items.push({ text: m[2], selected: m[1] === "> " });
   }
@@ -345,7 +358,8 @@ export function agyQueue(screen: string, text: string) {
   return sending ? "sending" : "ready";
 }
 
-const normalize = (s: string) => s.replace(/\s+/g, " ").replace(/(?:…|\.\.\.)$/, "").trim();
+// AGY cuts long rows by bytes, so a split CJK character shows as U+FFFD before the ellipsis.
+const normalize = (s: string) => s.replace(/\s+/g, " ").replace(/\uFFFD*(?:…|\.\.\.)$/, "").trim();
 // The picker shortens long prompts; the overview stores 160 characters.
 export function samePrompt(shown: string, prompt: string) {
   const a = normalize(shown);

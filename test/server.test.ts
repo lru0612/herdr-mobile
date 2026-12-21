@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 import { HistoryCache, SessionFile, leadingString, normalizeEntry, TOOL_TEXT_LIMIT } from "../server/history.ts";
-import { agyEditor, menuMatches, rewindMenu, samePrompt } from "../server/agy.ts";
+import { agyEditor, menuMatches, rewindMenu, rewindOpen, samePrompt } from "../server/agy.ts";
 import { SessionIndex, sessionDirFor, parentIdOf } from "../server/session-index.ts";
 import { Hub } from "../server/hub.ts";
 import { Auth, createPairing } from "../server/auth.ts";
@@ -177,6 +177,13 @@ test("AGY screen: picker rows, the input box and matching rows against the log",
   assert.ok(!menuMatches(items, ["AGYDEMO alpha", "AGYDEMO bravo"], 0));
   assert.ok(!menuMatches(items, ["别的", "AGYDEMO bravo"], 1));
   assert.equal(rewindMenu("> AGYDEMO alpha\nKeyboard:"), null);
+  // A list taller than the panel shows only a window of prompts plus its scroll position (AGY 1.5.14).
+  const scrolled = picker.replace("  (current)", "  (current)\n  [2-3 of 3 items]").replace("  AGYDEMO alpha\n    (just now)\n", "");
+  const windowed = rewindMenu(scrolled)!;
+  assert.deepEqual(windowed.map((i) => i.text), ["AGYDEMO bravo", "(current)"]);
+  assert.ok(menuMatches(windowed, ["AGYDEMO alpha", "AGYDEMO bravo"], 1));
+  assert.ok(rewindOpen(scrolled) && rewindOpen(picker.replace("> AGYDEMO bravo", "? 认不出的行")));
+  assert.ok(!rewindOpen(rule + "\n>\n" + rule + "\n? for shortcuts"));
   const box = ["> AGYDEMO alpha", "", "  tok0", rule.slice(0, 60), rule, "> AGYDEMO charlie", "  第二行", rule, "? for shortcuts"].join("\n");
   assert.equal(agyEditor(box), "AGYDEMO charlie\n第二行");
   assert.equal(agyEditor("Loading…"), null);
@@ -187,6 +194,9 @@ test("AGY screen: picker rows, the input box and matching rows against the log",
   assert.equal(agyEditor(typed), "AGYDEMO delta\n第二行");
   // The picker cuts long prompts; short ones must match exactly.
   assert.ok(samePrompt("请把整个移动端的分支与回退流程重新梳理…", "请把整个移动端的分支与回退流程重新梳理一遍"));
+  // AGY 1.5.14 truncates rows by bytes and can split the last CJK character.
+  assert.ok(samePrompt("第4个问题：请检查这一段很长的说明文字，请检查这一段\uFFFD...", "第4个问题：请检查这一段很长的说明文字，请检查这一段很长的说明文字，"));
+  assert.ok(!samePrompt("第4个问题：请检查这一段很长的说明文字，请检查这一段\uFFFD...", "第5个问题：请检查这一段很长的说明文字，请检查这一段很长的"));
   assert.ok(!samePrompt("继续", "继续看看"));
 });
 
