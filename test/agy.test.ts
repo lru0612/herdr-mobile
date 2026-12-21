@@ -682,6 +682,9 @@ test("AGY: rewind can change the stored trajectory without truncating the transc
   assert.equal(svc.page(sid, null, 15)?.leafId, "s3");
   assert.equal((await svc.search.find("旧尾部", svc.tree().projects)).hits.length, 1);
   db.exec("DELETE FROM steps WHERE idx >= 2");
+  // A real rewind comes long after AGY's last write. Within one clock tick SQLite keeps size and mtime.
+  const later = new Date(Date.now() + 1000);
+  fs.utimesSync(path.join(agyDir, "conversations", `${uuid}.db`), later, later);
   svc.checkTail(sid);
   assert.equal(svc.page(sid, null, 15)?.leafId, "s1");
   await svc.rescan();
@@ -743,13 +746,14 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
   const rule = "─".repeat(80);
   const rows = () => [...(agy.extra ? ["系统补充的提问"] : []), ...prompts.slice(0, agy.db.prepare("SELECT count(*) AS n FROM steps").get()!.n as number / 2), "(current)"];
   const screen = () => {
-    const box = [rule, `> ${agy.editor}`.trimEnd(), rule, "? for shortcuts"];
+    const box = [rule, `> ${agy.editor}`.trimEnd(), rule, "? for shortcuts    Gemini 4 Carbon · high"];
     if (agy.menu < 0) return ["> 第一个问题", "", ...box].join("\n");
     return [...box.slice(0, 3), "Rewind Conversation", "", ...rows().flatMap((r, i) => [`${i === agy.menu ? ">" : " "} ${r.slice(0, 60)}`, "    (just now)", ""]),
       "Keyboard: ↑/↓ Navigate  enter Select  esc Cancel"].join("\n");
   };
   const terminal = { address: "t7", state: "live", cwd: project.path, created_ms: 1, labels: { "pi.item": sid }, foreground: { pid: 4242 }, status: { app: "antigravity", state: "done" } };
   const sent: string[] = [];
+  const closed: string[] = [];
   let typed = "", forking = false, badArg = false;
   const second = { ...terminal, address: "t8", created_ms: 2, labels: {} as Record<string, string>,
     foreground: { pid: 5252, cwd: project.path, argv: ["agy", "--conversation", uuid] }, status: { app: "agy", state: "idle" } };
@@ -761,6 +765,7 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
       assert.equal(p.argv[2], `exec agy --conversation ${uuid}`);
       assert.equal(p.cwd, project.path);
       second.labels = p.labels;
+      second.state = "live";
       second.foreground.argv[2] = badArg ? child : uuid;
       svc.herdr.terminals.set(second.address, second);
       assert.equal(svc.agy!.resolve(second), null);
@@ -769,6 +774,11 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
     }
     if (method === "terminal.get") return p.terminal === "t7" ? terminal : second;
     assert.equal(p.terminal, forking ? "t8" : "t7", "no fork input may reach the original terminal");
+    if (method === "terminal.kill" || method === "terminal.rm") {
+      closed.push(method);
+      second.state = "finished";
+      return method === "terminal.kill" ? second : { removed: "t8" };
+    }
     if (method === "terminal.read") {
       const prefix = !forking ? "" : agy.id === uuid ? notice : `Forked conversation.\nTo go back, use: /resume ${uuid}\n`;
       return { text: prefix + screen().replace("> 第一个问题\n\n", "") };
@@ -840,9 +850,19 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
   await assert.rejects(svc.branch(sid, "s2", leaf(), "fork", false), /空间/);
   svc.herdr.herdrApp.value = { spaces: [{ id: "sp", folder: project.path, tabs: [] }] };
   badArg = true;
-  await assert.rejects(svc.branch(sid, "s2", leaf(), "fork", false), { code: "AGY_FORK", terminal: "t8", message: /AGY 进程/ });
+  // A client that never forked would be a second writer on the parent: close it.
+  await assert.rejects(svc.branch(sid, "s2", leaf(), "fork", false),
+    (e: any) => e.code === "AGY_FORK" && e.terminal === undefined && /AGY 进程.*已关闭新开的终端/.test(e.message));
+  assert.deepEqual(closed, ["terminal.kill", "terminal.rm"]);
   assert.deepEqual(sent, []);
   badArg = false;
+  // One that already holds a conversation of its own stays for the user to check.
+  const saved = fs.readFileSync(locks, "utf8");
+  hold(uuid.replace(/a+$/, "dddddd"));
+  await assert.rejects(svc.branch(sid, "s2", leaf(), "fork", false), { code: "AGY_FORK", terminal: "t8", message: /AGY 进程.*不要重复创建/ });
+  fs.writeFileSync(locks, saved);
+  assert.deepEqual(closed, ["terminal.kill", "terminal.rm"]);
+  assert.deepEqual(sent, []);
   const before = svc.page(sid, null, 15);
   const fork = await svc.branch(sid, "s2", leaf(), "fork", false);
   assert.deepEqual(fork, { ok: true, draft: long, sessionId: `antigravity:${child}` });
@@ -861,6 +881,7 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
   await svc.rescan();
   assert.deepEqual(folder(), [fork.sessionId, sid]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, "agy-forks.json"), "utf8"))[child].at, 2);
+  assert.deepEqual(closed, ["terminal.kill", "terminal.rm"], "a confirmed fork keeps its terminal");
 });
 
 test("AGY: a stopped turn reads as aborted, without a duplicate API error step", async (t) => {

@@ -9,7 +9,7 @@ import { BridgeServer, type BridgeConn } from "./bridges.ts";
 import { Hub } from "./hub.ts";
 import { LiveState } from "./live-state.ts";
 import { AgyIndex, agyEditor, agyQueue, isAgy, menuMatches, rewindMenu } from "./agy.ts";
-import { currentAgyModel, listAgyModels, modelCompletion, modelConfirmed, modelPrompt } from "./agy-models.ts";
+import { currentAgyModel, forkOffer, listAgyModels, modelCompletion, modelConfirmed, modelPrompt } from "./agy-models.ts";
 import { planAnswer, questionMenu } from "./agy-questions.ts";
 import { ContentSearch } from "./content-search.ts";
 import { SessionIndex, type SessionMeta } from "./session-index.ts";
@@ -788,9 +788,10 @@ export class Service {
     };
     let reserved: string | undefined;
     try {
-      const ready = (s: string) => agyEditor(s) === "" && !rewindMenu(s) &&
-        /⚠ Conversation already open\s+⎿\s+When you opened this conversation it was already open in another CLI instance on this machine\. Sending messages from both may cause conflicts\. Use \/fork to continue here separately\.\s+─{20,}\n>\s*\n─{20,}\s+\? for shortcuts[^\n]*\s*$/.test(s);
-      if (!await this.waitScreen(address, ready, 15000)) throw new HttpError(409, "AGY_FORK", "没有识别到 AGY 的独立分支提示");
+      // AGY's own offer to /fork, right above its empty prompt in any mode.
+      const ready = forkOffer;
+      // A login shell and AGY on the shared disk took ~20 s to start under load.
+      if (!await this.waitScreen(address, ready, 40_000)) throw new HttpError(409, "AGY_FORK", "没有识别到 AGY 的独立分支提示");
       const t = await check();
       const pid = t.foreground?.pid;
       const argv: string[] = t.foreground?.argv ?? [];
@@ -836,9 +837,32 @@ export class Service {
       return { id: child, cleared };
     } catch (err) {
       const reason = err instanceof HttpError ? err.message : "未确认分支状态";
+      if (await this.closeForkClient(address, created, nonce, sid)) {
+        throw new HttpError(409, "AGY_FORK", `${reason}。已关闭新开的终端，原会话没有改动，可以重试`);
+      }
       throw new HttpError(409, "AGY_FORK", `${reason}。请检查新终端 ${address}，不要重复创建`, address);
     } finally {
       if (reserved) this.navigating.delete(reserved);
+    }
+  }
+
+  /**
+   * A fork terminal that holds no conversation of its own is a second, unlocked writer on the source.
+   * The desktop may type a resume command into it, which AGY sends as prompts. Close it unless it forked.
+   */
+  private async closeForkClient(address: string, created: number, nonce: string, source: string) {
+    try {
+      const t = await this.herdr.call("terminal.get", { terminal: address });
+      if (t?.address !== address || t.created_ms !== created || t.labels?.["herdr-mobile.fork"] !== nonce) return false;
+      if (t.state === "live") {
+        if (t.foreground?.pid && this.agy!.heldBy(t.foreground.pid, source)) return false;
+        if ((await this.herdr.call("terminal.kill", { terminal: address }, 20_000))?.state !== "finished") return false;
+      }
+      await this.herdr.call("terminal.rm", { terminal: address });
+      return true;
+    } catch (e) {
+      log(`AGY fork cleanup ${address} failed:`, String((e as Error).message));
+      return false;
     }
   }
 

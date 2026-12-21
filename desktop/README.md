@@ -31,3 +31,7 @@
 2. 初始化 `new OrgRemote(servers, { owner, onPart, onError })`，并调用 `org.setOpSync(op => remote.enqueue(op))`。`owner(sid)` 通过项目索引解析机器；`onPart(machine, value)` 用 `org.replaceMachinePart(machine, value.org, owned)` 更新本机负责的会话，再重放 `remote.pending(machine)`，最后刷新视图。
 3. 周期调用 `remote.flush().then(() => remote.pull())`，例如每 20 秒一次。项目列表发生变化时用 `remote.sendProjects(machine, projects)` 提交最新的完整列表。对已经 `remote.switched(machine)` 的机器，停止旧的 `org.json` 推送和桌面自动分支归位，避免重复写入。
 4. 检查归档操作携带项目 `key`。在桌面执行 `herdr-app check ~/.config/herdr-app/mods/pi-projects` 和 `herdr-app status`。然后用测试项目验证：先在桌面移动会话看手机更新，再在手机移回看桌面下一次轮询同步，最后检查断线恢复时有无重复操作。未完成桌面适配时，不要假定手机整理结果会在原桌面插件里自动显示。
+
+## 恢复会话时不要向运行中的程序输入
+
+如果桌面插件在恢复会话时，会用 `hc send` 把恢复命令（例如 `agy --conversation <ID>` 或 `pi --session <ID>`）输入已有终端，发送前请用 `hc get --json <终端>` 重新核对：只有前台程序是 shell，并且 `status.app` 为空时才输入。否则只聚焦该终端。对一个仍在运行的 AGY 来说，这段文字会被当成提问发给模型；如果这个 AGY 是同一会话的第二个客户端，它还会写入原会话。

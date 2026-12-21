@@ -56,6 +56,13 @@ export function modelPrompt(screen: string) {
   return { label: normalized(footer[2]), above: lines.slice(0, end - 2).filter(Boolean).slice(-2) };
 }
 
+/** A second client's offer to /fork a conversation another CLI holds, right above its empty prompt. */
+export function forkOffer(screen: string) {
+  const [warning, offer] = modelPrompt(screen)?.above.map((l) => l.trim()) ?? [];
+  return warning === "⚠ Conversation already open" &&
+    /^⎿\s+When you opened this conversation it was already open in another CLI instance on this machine\. Sending messages from both may cause conflicts\. Use \/fork to continue here separately\.$/.test(offer ?? "");
+}
+
 export function currentAgyModel(models: AgyModel[], label: string) {
   const found = models.filter((m) => labels(m).includes(label));
   return found.length === 1 ? found[0] : null;
