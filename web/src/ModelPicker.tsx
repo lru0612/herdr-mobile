@@ -1,14 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { Icon } from "./icons";
-import { modelChoices } from "./navigation";
+import { isAgySession, modelChoices } from "./navigation";
 import { SheetDialog } from "./Sheet";
 import type { Model } from "./types";
 
-type Catalog = { current: Model | null; models: Model[] };
+type Catalog = { current: Model | null; models: Model[]; token?: string };
 
-export function ModelPicker({ sid, current, onClose, onSelected }: {
-  sid: string; current: Model | null; onClose: () => void; onSelected: (model: Model) => void;
+export function ModelPicker({ sid, current, onClose, onSelected, onCurrent }: {
+  sid: string; current: Model | null; onClose: () => void; onSelected: (model: Model) => void; onCurrent?: (model: Model | null) => void;
 }) {
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [query, setQuery] = useState("");
@@ -17,11 +17,15 @@ export function ModelPicker({ sid, current, onClose, onSelected }: {
   const search = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const base = `/api/sessions/${encodeURIComponent(sid)}`;
+  const agy = isAgySession(sid);
 
   async function load() {
+    setCatalog(null);
     setError("");
     try {
-      setCatalog(await api<Catalog>(`${base}/models`));
+      const result = await api<Catalog>(`${base}/models`);
+      setCatalog(result);
+      onCurrent?.(result.current);
     } catch (e) {
       setError(`无法读取模型列表：${(e as Error).message}`);
     }
@@ -34,8 +38,8 @@ export function ModelPicker({ sid, current, onClose, onSelected }: {
     setSaving(model);
     setError("");
     try {
-      await api(`${base}/model`, { body: { provider: model.provider, modelId: model.id } });
-      onSelected(model);
+      const result = await api<{ model?: Model }>(`${base}/model`, { body: { provider: model.provider, modelId: model.id, token: catalog?.token } });
+      onSelected(result.model ?? model);
       onClose();
     } catch (e) {
       setSaving(null);
@@ -43,7 +47,8 @@ export function ModelPicker({ sid, current, onClose, onSelected }: {
     }
   }
 
-  const { choices, selected } = modelChoices(catalog?.models ?? [], current ?? catalog?.current ?? null, query);
+  const selectedModel = agy ? catalog?.current : current ?? catalog?.current;
+  const { choices, selected } = modelChoices(catalog?.models ?? [], selectedModel ?? null, query);
   return (
     <SheetDialog title="切换模型" className="model-sheet" onClose={() => { if (!saving) onClose(); }}>
       <div className={`model-panel${catalog && catalog.models.length <= 4 ? " compact" : ""}`}>
@@ -52,6 +57,7 @@ export function ModelPicker({ sid, current, onClose, onSelected }: {
           <span role="status">{saving ? "正在切换…" : catalog && `${choices.length} 个模型`}</span>
           <button className="icon-btn" aria-label="关闭模型选择" disabled={!!saving} onClick={onClose}><Icon name="close" /></button>
         </div>
+        {agy && <p className="sheet-note">{catalog && !catalog.current && "未识别当前模型。"}切换后，AGY 会记住选择，可能影响新会话。</p>}
         <div className="search-box">
           <Icon name="search" />
           <input type="search" ref={search} aria-label="搜索模型" placeholder="搜索名称、ID 或服务商" autoCapitalize="none"
@@ -61,7 +67,7 @@ export function ModelPicker({ sid, current, onClose, onSelected }: {
             search.current?.focus();
           }}><Icon name="close" size={16} /></button>}
         </div>
-        {error && <div className="error-box small" role="alert">{error} {!catalog && <button className="link" onClick={load}>重试</button>}</div>}
+        {error && <div className="error-box small" role="alert">{error} {(!catalog || agy) && <button className="link" onClick={load}>{catalog ? "刷新列表" : "重试"}</button>}</div>}
         <div className="model-list scroll" ref={list}>
           {!catalog && !error && <div className="empty" role="status"><span className="spin" /> 正在读取模型…</div>}
           {catalog && !choices.length && <div className="empty">{catalog.models.length ? "没有匹配的模型，试试更短的关键词" : "这个会话没有可用模型"}</div>}

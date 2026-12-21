@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { agyEditor, agyQueue } from "../server/agy.ts";
+import { currentAgyModel, modelCompletion, modelConfirmed, modelPrompt, parseAgyModels } from "../server/agy-models.ts";
 import { Service } from "../server/service.ts";
 import { Api } from "../server/api.ts";
 import { questionMenu, questionsOf, readAnswer } from "../server/agy-questions.ts";
@@ -229,6 +230,91 @@ const png = fs.readFileSync(new URL("../web/public/apple-touch-icon.png", import
 const photo = { type: "image", mimeType: "image/png", data: png.toString("base64") } as const;
 const editor = `${menuRule}\n>\n${menuRule}\n? for shortcuts`;
 const attached = (n: number) => `  ▸ 📎 ${n} media attached  (ctrl+o to expand)\n${editor}`;
+
+const catalog = "alpha-high\tAlpha (High)\nbeta-2.1-low\tBeta 2.1 (Low)\nbeta-2.1-low\tbeta-2.1-low\n";
+const modelBox = (label: string) => `${menuRule}\n>\n${menuRule}\n? for shortcuts     ${label}`;
+const completion = (rows: string) => `${menuRule}\n> /model beta-2.1-low\n${menuRule}\n${rows}\n\n  ↑/↓ Navigate · enter Select · tab Complete\n          Alpha · high`;
+const exact = "> Beta 2.1 (Low)     beta-2.1-low";
+const ack = `> /model\n  ⎿  Model set to Beta 2.1 (Low)\n\n${modelBox("Beta 2.1 · low")}`;
+
+test("AGY models: deduplicate IDs, require the exact effort, editor, completion and fresh acknowledgement", () => {
+  const models = parseAgyModels(catalog + "not a model\n/other\tCommand\nbad id\tInvalid\na;b\tInvalid\n");
+  assert.deepEqual(models.map((m) => m.id), ["alpha-high", "beta-2.1-low"]);
+  assert.equal(models[1].name, "Beta 2.1 (Low)");
+  assert.equal(currentAgyModel(models, modelPrompt(modelBox("Alpha · high"))!.label), models[0]);
+  assert.equal(currentAgyModel(models, "alpha (low)"), null);
+  assert.equal(modelPrompt(modelBox("Alpha · high").replace(">", "> draft")), null);
+  const plan = modelBox("plan · Alpha · high").replace(">", "> Plan mode: research & plan only (shift+tab to cycle)");
+  assert.equal(modelPrompt(plan)?.label, "alpha (high)");
+  assert.equal(modelPrompt(plan.replace("? for shortcuts", "")), null);
+  assert.equal(modelPrompt(plan.replace("plan ·", "accept-edits ·")), null);
+  assert.equal(modelPrompt(modelBox("accept-edits · Alpha · high"))?.label, "alpha (high)");
+  assert.equal(modelPrompt(`${modelBox("Alpha · high")}\nSwitch Model`), null);
+  assert.equal(modelPrompt(modelBox("Alpha · high").replace("? for", `  ● [22:01:02] test running\n${menuRule}\n? for`))?.label, "alpha (high)");
+  assert.equal(modelCompletion(completion(exact), models[1])?.offset, 0);
+  assert.equal(modelCompletion(completion(`> beta-2.1-low-1m\n  ${exact.slice(2)}`), models[1])?.offset, 1);
+  assert.equal(modelCompletion(completion(exact + "-1m"), models[1]), null);
+  assert.equal(modelCompletion(completion(exact).replace("/model", "/other"), models[1]), null);
+  assert.ok(modelConfirmed(ack, models[1]));
+  assert.ok(modelConfirmed(ack.replace("Model set", "Model already set"), models[1]));
+  assert.ok(!modelConfirmed(ack.replace("· low", "· high"), models[1]));
+  assert.ok(!modelConfirmed(ack.replace("(Low)", "(High)"), models[1]));
+  assert.ok(!modelConfirmed(ack.replace("\n\n", "\nother answer\n"), models[1]));
+});
+
+test("AGY models: reading never types; validate catalog and live owner before committing the choice", async (t) => {
+  const { svc } = fixture(t, user);
+  await svc.rescan();
+  const terminal = { address: "t7", state: "live", foreground: { pid: 42 }, labels: { "pi.item": sid }, status: { app: "agy", state: "idle" } };
+  svc.herdr.terminals.set(terminal.address, terminal);
+  let owner = 42, screen = modelBox("Alpha · high"), available = catalog, changeOwner = false;
+  svc.agy!.ownerPid = () => owner;
+  t.mock.method(svc as any, "agyModels", async () => parseAgyModels(available));
+  const typed: string[] = [];
+  svc.herdr.call = async (method, p: any) => {
+    assert.equal(p.terminal, terminal.address);
+    if (method === "terminal.get") return terminal;
+    if (method === "terminal.read") return { text: screen };
+    assert.equal(method, "terminal.keys");
+    const keys = p.keys.join("");
+    typed.push(keys);
+    if (keys === "enter") screen = ack;
+    else if (keys === "down") screen = completion(exact);
+    else {
+      screen = completion(`> beta-2.1-low-1m\n  ${exact.slice(2)}`);
+      if (changeOwner) owner++;
+    }
+    return {};
+  };
+  const { token, current } = await svc.models(sid);
+  assert.equal(current.id, "alpha-high");
+  const select = () => svc.setModel(sid, "AGY", "beta-2.1-low", token);
+  await assert.rejects(svc.setModel(sid, "AGY", "beta-2.1-low\n/reload", token), /列表/);
+  available = "alpha-high\tAlpha (High)";
+  await assert.rejects(select(), /列表/);
+  available = catalog;
+  terminal.status.state = "working";
+  await assert.rejects(select(), /空闲/);
+  terminal.status.state = "done";
+  screen = modelBox("Alpha · high").replace(">", "> desktop draft");
+  await assert.rejects(select(), /草稿/);
+  screen = modelBox("Beta 2.1 · low");
+  await assert.rejects(select(), /刷新/);
+  assert.deepEqual(typed, []);
+  screen = modelBox("Alpha · high");
+  changeOwner = true;
+  await assert.rejects(select(), /空闲|变化/);
+  assert.deepEqual(typed, ["/modelspacebeta-2.1-low"]);
+  owner = 42;
+  changeOwner = false;
+  screen = modelBox("Alpha · high");
+  const switching = select();
+  await assert.rejects(select(), /另一个/);
+  const result = await switching;
+  assert.equal(result.model?.id, "beta-2.1-low");
+  assert.deepEqual(typed.slice(1), ["/modelspacebeta-2.1-low", "down", "enter"]);
+  assert.equal((await svc.models(sid)).current.id, "beta-2.1-low");
+});
 
 const workingBox = `⣽  Generating...\n${menuRule}\n>\n${menuRule}\nesc to cancel   model`;
 const queuedBox = (text: string, sending = false) => `⣽  Generating...\n▸ ${text}${sending ? "\n  ⎿  Sending to agent..." : " (alt+m to send immediately)"}\n${menuRule}\n>\n${menuRule}\n  Press up to edit queued messages    model`;

@@ -13,7 +13,6 @@ import { Router, HttpError, sendJson, readJson, sendError, baseHeaders, type Ctx
 import { AuthError, type Device } from "./auth.ts";
 import type { Service } from "./service.ts";
 import type { HubEntry } from "./hub.ts";
-import { isAgy } from "./agy.ts";
 import { parsePhotos } from "./images.ts";
 import { RpcError } from "./hc.ts";
 import { log } from "./log.ts";
@@ -385,12 +384,6 @@ export class Api {
       if (!ID_RE.test(params.id)) throw new HttpError(400, "BAD_ID", "无效的会话 ID");
       return params.id;
     };
-    /** AGY sessions have no bridge: model switching is pi-only. */
-    const piSid = (params: Record<string, string>) => {
-      const id = sid(params);
-      if (isAgy(id)) throw new HttpError(409, "AGY_READONLY", "AGY 的模型请在终端里切换");
-      return id;
-    };
     const messageId = (value: unknown) => {
       if (typeof value !== "string" || !/^[A-Za-z0-9-]{8,64}$/.test(value)) throw new HttpError(400, "BAD_CLIENT_ID", "无效的消息 ID");
       return value;
@@ -451,13 +444,13 @@ export class Api {
     });
     r.get("/api/sessions/:id/models", async ({ req, res, params }) => {
       this.device(req);
-      sendJson(res, 200, await svc.models(piSid(params)));
+      sendJson(res, 200, await svc.models(sid(params)));
     });
     r.post("/api/sessions/:id/model", async ({ req, res, params }) => {
       this.device(req);
       const body = await readJson(req);
       if (typeof body.provider !== "string" || typeof body.modelId !== "string") throw new HttpError(400, "BAD_MODEL", "缺少模型");
-      sendJson(res, 200, await svc.setModel(piSid(params), body.provider, body.modelId));
+      sendJson(res, 200, await svc.setModel(sid(params), body.provider, body.modelId, body.token));
     });
     r.post("/api/projects/new", async ({ req, res }) => {
       this.device(req);

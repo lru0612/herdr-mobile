@@ -9,6 +9,7 @@ import { BridgeServer, type BridgeConn } from "./bridges.ts";
 import { Hub } from "./hub.ts";
 import { LiveState } from "./live-state.ts";
 import { AgyIndex, agyEditor, agyQueue, isAgy, menuMatches, rewindMenu } from "./agy.ts";
+import { currentAgyModel, listAgyModels, modelCompletion, modelConfirmed, modelPrompt } from "./agy-models.ts";
 import { planAnswer, questionMenu } from "./agy-questions.ts";
 import { ContentSearch } from "./content-search.ts";
 import { SessionIndex, type SessionMeta } from "./session-index.ts";
@@ -1161,14 +1162,80 @@ export class Service {
     return { ok: true, via: "terminal", outcome: r?.outcome ?? null };
   }
 
+  private agyCatalog?: ReturnType<typeof listAgyModels>;
+
+  // Share only concurrent lookups. A new open or selection must see the current CLI catalog.
+  private agyModels() {
+    return this.agyCatalog ??= listAgyModels().finally(() => { this.agyCatalog = undefined; });
+  }
+
+  private async agyModelTarget(sessionId: string) {
+    const address = this.agyTerminal(sessionId);
+    const pid = await this.agyOwner(address, sessionId);
+    const prompt = modelPrompt(await this.screen(address));
+    if (!prompt || this.agy?.ownerPid(sessionId) !== pid) {
+      throw new HttpError(409, "AGY_INPUT", "请先在终端处理 AGY 草稿、附件或菜单，确认输入框为空");
+    }
+    const token = crypto.createHash("sha256").update(JSON.stringify([sessionId, address, pid, prompt.label])).digest("hex");
+    return { address, pid, label: prompt.label, token };
+  }
+
   async models(sessionId: string) {
+    if (isAgy(sessionId)) {
+      const { token, label } = await this.agyModelTarget(sessionId);
+      const models = await this.agyModels();
+      if (token !== (await this.agyModelTarget(sessionId)).token) throw new HttpError(409, "STALE", "AGY 会话或模型已变化，请刷新列表");
+      return { token, models, current: currentAgyModel(models, label) };
+    }
     const conn = this.bridges.bySession(sessionId);
     if (!conn) throw new HttpError(409, "NO_BRIDGE", "这个会话没有 bridge 连接");
     const ack = await this.bridges.command(conn, "models", {}, 10_000);
     return ack.result;
   }
 
-  async setModel(sessionId: string, provider: string, modelId: string) {
+  async setModel(sessionId: string, provider: string, modelId: string, token?: unknown) {
+    if (isAgy(sessionId)) {
+      if (provider !== "AGY" || typeof token !== "string") throw new HttpError(400, "BAD_MODEL", "请重新打开 AGY 模型列表");
+      if (this.navigating.has(sessionId)) throw new HttpError(409, "BUSY", "正在处理另一个会话操作");
+      this.navigating.add(sessionId);
+      try {
+        this.agyTerminal(sessionId);
+        const model = (await this.agyModels()).find((m) => m.id === modelId);
+        if (!model) throw new HttpError(409, "BAD_MODEL", "模型不在当前 AGY 列表中，请刷新");
+        const target = await this.agyModelTarget(sessionId);
+        const { address, pid } = target;
+        if (target.token !== token) throw new HttpError(409, "STALE", "AGY 会话或模型已变化，请刷新列表");
+        const check = async () => {
+          await this.agyOwner(address, sessionId, pid);
+          const screen = await this.screen(address);
+          if (this.agy?.ownerPid(sessionId) !== pid) throw new HttpError(409, "STALE", "AGY 会话已变化");
+          return screen;
+        };
+        const mismatch = () => new HttpError(409, "AGY_MODEL", "未确认目标选项，未按回车，请检查 AGY 终端");
+        // Type only a validated catalog ID, not text from the request. Keep Enter separate.
+        await this.keys(address, [..."/model", "space", ...model.id]);
+        const match = (s: string) => modelCompletion(s, model);
+        const choice = await this.waitScreen(address, match, 1800);
+        if (!choice) {
+          const screen = await check();
+          if (agyEditor(screen) === `/model ${model.id}` && screen.includes("↑/↓ Navigate · enter Select · tab Complete")) {
+            await this.keys(address, ["ctrl+u"]);
+          }
+          throw mismatch();
+        }
+        if (choice.offset) {
+          if (JSON.stringify(match(await check())) !== JSON.stringify(choice)) throw mismatch();
+          await this.keys(address, Array(Math.abs(choice.offset)).fill(choice.offset > 0 ? "down" : "up"));
+          if (!await this.waitScreen(address, (s) => match(s)?.offset === 0, 1200)) throw mismatch();
+        }
+        if (match(await check())?.offset !== 0) throw mismatch();
+        await this.keys(address, ["enter"]);
+        if (!await this.waitScreen(address, (s) => modelConfirmed(s, model), 3000) || !modelConfirmed(await check(), model)) {
+          throw new HttpError(504, "UNCERTAIN", "未确认 AGY 切换成功，请检查终端，不会自动重试");
+        }
+        return { ok: true, model };
+      } finally { this.navigating.delete(sessionId); }
+    }
     const conn = this.bridges.bySession(sessionId);
     if (!conn) throw new HttpError(409, "NO_BRIDGE", "这个会话没有 bridge 连接");
     await this.bridges.command(conn, "setModel", { provider, modelId }, 15_000);

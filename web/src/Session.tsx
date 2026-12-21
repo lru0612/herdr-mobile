@@ -770,6 +770,7 @@ export default function SessionView({ sid }: { sid: string }) {
   const [resuming, setResuming] = useState(false);
   const [actionErr, setActionErr] = useState<string | null>(null);
   const [choosingModel, setChoosingModel] = useState(false);
+  const [agyModel, setAgyModel] = useState<Model | null>(null);
   const [menu, setMenu] = useState<{ entry: Entry; leaf: string | null; anchor: HTMLElement } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   // Keep the composer mounted while pi replaces its bridge connection.
@@ -788,6 +789,8 @@ export default function SessionView({ sid }: { sid: string }) {
     return null;
   }, [tree, sid]);
   const agy = isAgySession(sid);
+  const model = agy ? agyModel : d.run?.model;
+  useEffect(() => { setAgyModel(null); }, [live?.address, live?.created]);
   const title = starting ? `${launch!.project} · 新会话` : treeSession?.s.title ?? d.title ?? live?.title ?? "会话";
 
   const running = Boolean(d.run?.running) || live?.status === "working";
@@ -998,9 +1001,9 @@ export default function SessionView({ sid }: { sid: string }) {
             {launch ? (launch.error ? "未能启动" : "正在启动 pi…") : live ? (status ? STATUS_TEXT[status] : "运行中") : tree ? "未运行" : "连接中"}
             {d.loading && d.entries.length > 0 && <span className="spin" aria-label="正在同步" />}
             {!launch && !agy && live && !live.bridge && <span className="dim"> · 重开会话可启用实时流</span>}
-            {!agy && (live?.bridge || d.run?.model) && (
-              <button className="model-chip" onClick={() => setChoosingModel(true)} aria-label="切换模型" aria-haspopup="dialog" aria-expanded={choosingModel}>
-                <span className="model-name">{d.run?.model?.name || d.run?.model?.id || "选择模型"}</span>
+            {(agy ? !!live : live?.bridge || d.run?.model) && (
+              <button className="model-chip" disabled={agy && (active || !!busy)} onClick={() => setChoosingModel(true)} aria-label="切换模型" aria-haspopup="dialog" aria-expanded={choosingModel}>
+                <span className="model-name">{model?.name || model?.id || "选择模型"}</span>
                 <span className="model-caret" aria-hidden="true" />
               </button>
             )}
@@ -1075,7 +1078,8 @@ export default function SessionView({ sid }: { sid: string }) {
         return <MessageMenu anchor={menu.anchor} side={menu.entry.kind === "user" ? "end" : "start"} note={note} actions={actions}
           busy={busy} onRun={(key) => void run(key)} onClose={() => setMenu(null)} />;
       })()}
-      {choosingModel && <ModelPicker sid={sid} current={d.run?.model ?? null} onClose={() => setChoosingModel(false)} onSelected={modelSelected} />}
+      {choosingModel && <ModelPicker sid={sid} current={model ?? null} onClose={() => setChoosingModel(false)}
+        onCurrent={agy ? setAgyModel : undefined} onSelected={agy ? setAgyModel : modelSelected} />}
     </div>
   );
 }
