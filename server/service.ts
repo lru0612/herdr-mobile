@@ -8,7 +8,7 @@ import { HerdrState, type Terminal } from "./herdr.ts";
 import { BridgeServer, type BridgeConn } from "./bridges.ts";
 import { Hub } from "./hub.ts";
 import { LiveState } from "./live-state.ts";
-import { AgyIndex, agyEditor, agyQueue, isAgy, menuMatches, rewindMenu, rewindOpen } from "./agy.ts";
+import { AgyIndex, agyEditor, agyQueue, isAgy, menuMatches, rewindClearCount, rewindMenu, rewindOpen } from "./agy.ts";
 import { currentAgyModel, forkOffer, listAgyModels, modelCompletion, modelConfirmed, modelPrompt } from "./agy-models.ts";
 import { planAnswer, questionMenu } from "./agy-questions.ts";
 import { ContentSearch } from "./content-search.ts";
@@ -726,7 +726,7 @@ export class Service {
     const pid = await this.agyOwner(address, sessionId, expectedPid);
     const screen = await this.screen(address);
     const editor = agyEditor(screen);
-    if (rewindOpen(screen) || editor === null || editor !== "") {
+    if (rewindOpen(screen) || !modelPrompt(screen)) {
       throw new HttpError(409, "AGY_INPUT", editor === null ? "没认出 AGY 的输入框，请查看终端后重试" : "AGY 输入框有文字或菜单未关，请先在终端处理");
     }
     return pid;
@@ -734,42 +734,61 @@ export class Service {
 
   /** Pick prompt `target` in AGY's /rewind list after checking the rows on screen, then empty its input box. */
   private async agyRewind(address: string, id: string, prompts: Turn[], target: number, expectedPid?: number) {
+    const agy = this.agy!;
+    const offset = agy.rewindOffset(id, prompts);
+    if (offset == null) throw new HttpError(409, "AGY_MISMATCH", "AGY 的提问步骤和手机记录对不上，请刷新后再试");
+    const texts = prompts.map((p) => p.text);
     const pid = await this.agyIdle(address, id, expectedPid);
     const press = async (keys: string[]) => {
       await this.agyOwner(address, id, pid);
       await this.keys(address, keys);
     };
-    // Never leave the picker open: it would swallow the next message typed into AGY.
-    const close = async () => {
-      if (!rewindOpen(await this.screen(address))) return false;
-      await press(["esc"]);
-      return true;
-    };
     await this.command(address, "/rewind");
-    if (!await this.waitScreen(address, (s) => rewindMenu(s)?.at(-1)?.selected, 4000)) {
-      if (await close()) throw new HttpError(409, "AGY_MISMATCH", "没认出 AGY 的回退列表，已关闭，没有回退");
-      throw new HttpError(504, "AGY_REWIND", "AGY 没有打开回退列表，请查看终端");
-    }
-    await press(Array(prompts.length - target).fill("up"));
-    const menu = await this.waitScreen(address, (s) => { const m = rewindMenu(s); return m && !m.at(-1)!.selected ? m : null; }, 3000);
-    if (!menu || !menuMatches(menu, prompts.map((p) => p.text), target)) {
-      await close();
-      throw new HttpError(409, "AGY_MISMATCH", "AGY 的回退列表和手机记录对不上，已取消");
-    }
-    await this.agyOwner(address, id, pid);
-    if (JSON.stringify(rewindMenu(await this.screen(address))) !== JSON.stringify(menu) || this.agy!.ownerPid(id) !== pid) {
-      await close();
-      throw new HttpError(409, "AGY_MISMATCH", "AGY 的回退列表已经变化，已取消");
+    try {
+      const initial = await this.waitScreen(address, rewindMenu, 4000);
+      if (!initial) {
+        if (rewindOpen(await this.screen(address))) throw new HttpError(409, "AGY_MISMATCH", "没认出 AGY 的回退列表，没有回退");
+        throw new HttpError(504, "AGY_REWIND", "AGY 没有打开回退列表，请查看终端");
+      }
+      if (!menuMatches(initial, texts, prompts.length, offset)) {
+        throw new HttpError(409, "AGY_MISMATCH", "AGY 的回退列表和手机记录对不上，已取消");
+      }
+      await press(Array(prompts.length - target).fill("up"));
+      const menu = await this.waitScreen(address, (s) => {
+        const m = rewindMenu(s);
+        return m?.selected === offset + target ? m : null;
+      }, 3000);
+      await this.agyOwner(address, id, pid);
+      if (!menu || !menuMatches(menu, texts, target, offset) || JSON.stringify(rewindMenu(await this.screen(address))) !== JSON.stringify(menu) ||
+          agy.rewindOffset(id, prompts) !== offset || agy.ownerPid(id) !== pid) {
+        throw new HttpError(409, "AGY_MISMATCH", "AGY 的回退位置和手机记录对不上，已取消");
+      }
+    } catch (err) {
+      // Only dismiss a picker we opened, and only before committing the selection.
+      if (rewindOpen(await this.screen(address))) await press(["esc"]);
+      throw err;
     }
     await this.keys(address, ["enter"]);
     const step = Number(prompts[target].id.slice(1));
-    const screen = await this.waitScreen(address, (s) => !rewindMenu(s) && agyEditor(s) !== null && this.agy!.stepEnd(id) === step ? s : null, 5000);
-    if (!screen) throw new HttpError(409, "AGY_PENDING", "AGY 还在等你在终端确认（例如是否还原文件）");
-    // AGY puts the prompt back in its input box; empty it so a phone send does not append to it.
-    if (!agyEditor(screen)) return true;
-    if (agyEditor(await this.screen(address)) !== agyEditor(screen)) return false;
-    await press(["ctrl+u"]);
-    return Boolean(await this.waitScreen(address, (s) => agyEditor(s) === "", 2000));
+    let seen: string | null = null;
+    const screen = await this.waitScreen(address, (s) => {
+      if (rewindOpen(s) || agy.stepEnd(id) !== step) return null;
+      // Ignore partial redraws. Only clear the same, fully visible prefill on two reads.
+      const editor = agyEditor(s);
+      const stable = editor !== null && editor === seen;
+      seen = editor;
+      return stable ? s : null;
+    }, 5000);
+    if (!screen) throw new HttpError(409, "AGY_PENDING", "未确认回退完成，请检查终端是否需要确认（例如是否还原文件）");
+    if (modelPrompt(screen)) return true;
+    const editor = agyEditor(screen)!;
+    const count = rewindClearCount(editor, prompts[target].text);
+    if (!count) return false;
+    await this.agyOwner(address, id, pid);
+    const latest = await this.screen(address);
+    if (rewindOpen(latest) || agyEditor(latest) !== editor || agy.stepEnd(id) !== step || agy.ownerPid(id) !== pid) return false;
+    await this.keys(address, Array(count).fill("ctrl+u"));
+    return Boolean(await this.waitScreen(address, modelPrompt, 2000));
   }
 
   /** AGY explicitly offers /fork in a second client. Never type in the source terminal. */
@@ -778,7 +797,9 @@ export class Service {
     const owner = await this.agyOwner(source, sid);
     const at = agy.stepEnd(sid);
     const stamp = agy.stamp(sid);
-    if (at == null || !stamp || agy.page(sid, null, 1)?.leafId !== leaf) throw new HttpError(409, "AGY_FORK", "无法核实原会话的分支位置");
+    if (at == null || !stamp || agy.page(sid, null, 1)?.leafId !== leaf || (target >= 0 && agy.rewindOffset(sid, prompts) == null)) {
+      throw new HttpError(409, "AGY_FORK", "无法核实原会话的分支位置");
+    }
     const nonce = crypto.randomUUID();
     const run = await this.startAgy(cwd, sid, nonce);
     const { address, created_ms: created } = run.terminal ?? {};
@@ -812,7 +833,7 @@ export class Service {
       if (agy.stamp(sid) !== stamp || agy.page(sid, null, 1)?.leafId !== leaf || !ready(await this.screen(address)) ||
           (await check()).foreground?.pid !== pid || agy.ownerPid(sid) !== owner) throw new HttpError(409, "STALE", "原会话或新终端已变化");
       await this.command(address, "/fork");
-      const child = await this.waitScreen(address, (s) => s.includes("Forked conversation.") && s.includes(`To go back, use: /resume ${uuid}`) && agyEditor(s) === ""
+      const child = await this.waitScreen(address, (s) => s.includes("Forked conversation.") && s.includes(`To go back, use: /resume ${uuid}`) && modelPrompt(s)
         ? agy.heldBy(pid, sid) : null, 6000);
       if (!child || agy.byId.has(child) || this.navigating.has(child) || agy.ownerPid(sid) !== owner || agy.stepEnd(child) !== at || agy.stamp(sid) !== stamp) {
         throw new HttpError(409, "AGY_FORK", "未能核实分支来源和历史边界");
@@ -890,7 +911,11 @@ export class Service {
     if (entry.kind === "user" && target < 0) throw new HttpError(409, "STALE", "AGY 会话已变化，请先刷新");
     if (action === "rewind" && target < 0) throw new HttpError(409, "LATEST", "这里已经是最新位置");
     const wanted = entry.kind === "user" || previous;
-    const prompt = wanted && target >= 0 ? agy.page(sessionId, null, 1, prompts[target].id)?.entries[0] : null;
+    const prompt = target >= 0 ? agy.page(sessionId, null, 1, prompts[target].id)?.entries[0] : null;
+    if (target >= 0) {
+      if (prompt?.kind !== "user" || prompt.truncated) throw new HttpError(409, "STALE", "无法核实完整提问，请刷新后再试");
+      prompts[target].text = prompt.text;
+    }
     this.navigating.add(sessionId);
     try {
       const { id, cleared } = action === "fork"
@@ -900,7 +925,7 @@ export class Service {
         await this.refreshAgy();
         this.checkTail(sessionId);
       }
-      const draft = cleared && prompt?.kind === "user" ? prompt.text : "";
+      const draft = cleared && wanted && prompt?.kind === "user" ? prompt.text : "";
       return { ok: true, draft, ...(id !== sessionId ? { sessionId: id } : {}), ...(cleared ? {} : { terminalDraft: true }) };
     } finally {
       this.navigating.delete(sessionId);
@@ -1106,8 +1131,8 @@ export class Service {
     try {
       if (!images.length && !steer) {
         const screen = await this.screen(address);
-        if (rewindOpen(screen) || agyEditor(screen) === null) {
-          throw new HttpError(409, "AGY_INPUT", "AGY 的输入框没有就绪（可能开着菜单或附件），文字已保留，请先查看终端");
+        if (rewindOpen(screen) || (agyEditor(screen) !== "" && !modelPrompt(screen))) {
+          throw new HttpError(409, "AGY_INPUT", "AGY 终端里可能还有草稿、菜单或附件，文字已保留，请先查看终端");
         }
         const before = this.agy!.stepEnd(sessionId) ?? -1;
         this.dedupe.begin(key, sessionId);

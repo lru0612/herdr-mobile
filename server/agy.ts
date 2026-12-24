@@ -294,9 +294,9 @@ function readEntry(fd: number, ref: Ref, full = false): Entry | null {
   return step && projectStep(step, ref, full);
 }
 
-export type MenuItem = { text: string; selected: boolean };
+type MenuItem = { text: string; selected: boolean };
+type RewindMenu = { items: MenuItem[]; first: number; total: number; selected: number };
 
-/** Items of AGY's /rewind picker on screen, or null when it is not open. */
 function rewindBounds(screen: string) {
   const lines = screen.split("\n").map((l) => l.trimEnd());
   const head = lines.findLastIndex((l) => l.trim() === "Rewind Conversation");
@@ -310,17 +310,27 @@ export function rewindOpen(screen: string) {
   return head >= 0 && end >= 0;
 }
 
-export function rewindMenu(screen: string): MenuItem[] | null {
+/** Keep the absolute cursor position even when the picker has scrolled past (current). */
+export function rewindMenu(screen: string): RewindMenu | null {
   const { lines, head, end } = rewindBounds(screen);
   if (head < 0 || end < 0) return null;
   const items: MenuItem[] = [];
+  let first = 0, total = 0;
   for (const l of lines.slice(head + 1, end)) {
-    // A list taller than the panel adds its scroll position, e.g. "[4-31 of 31 items]".
-    if (/^\s*\[\d+-\d+ of \d+ items\]$/.test(l)) continue;
+    if (total && l.trim()) return null;
+    const range = /^  \[(\d+)-(\d+) of (\d+) items\]$/.exec(l);
+    if (range) {
+      first = Number(range[1]) - 1;
+      total = Number(range[3]);
+      if (first < 0 || !items.length || first + items.length !== Number(range[2]) || first + items.length > total) return null;
+      continue;
+    }
     const m = /^(> |  )(\S.*)$/.exec(l);
     if (m) items.push({ text: m[2], selected: m[1] === "> " });
   }
-  return items.length && items.filter((i) => i.selected).length === 1 ? items : null;
+  const selected = items.findIndex((i) => i.selected);
+  if (selected < 0 || selected !== items.findLastIndex((i) => i.selected)) return null;
+  return { items, first, total: total || items.length, selected: first + selected };
 }
 
 /** Only accept the live editor with the expected number of staged attachments. */
@@ -338,6 +348,21 @@ export function agyEditor(screen: string, media = 0): string | null {
     return box.map((l, j) => (j ? l.replace(/^ {2}/, "") : l.slice(2))).join("\n").trim();
   }
   return null;
+}
+
+/** Match the whole restored draft, allowing AGY's soft wraps but not a partial or edited prompt. */
+export function rewindClearCount(editor: string, prompt: string) {
+  let rest = prompt.trim().replace(/\r\n/g, "\n");
+  if (!editor || !rest) return 0;
+  for (const row of editor.split("\n")) {
+    if (!rest.startsWith(row)) return 0;
+    rest = rest.slice(row.length).replace(/^ *\n?/, "");
+  }
+  if (rest) return 0;
+  // Ctrl+U removes the line up to the cursor, or joins lines at column zero.
+  const lines = prompt.trim().split("\n");
+  const count = lines.length - 1 + lines.filter(Boolean).length;
+  return count <= 200 ? count : 0;
 }
 
 // Only trust queue hints anchored to the current AGY input box, not text in the transcript.
@@ -368,11 +393,15 @@ export function samePrompt(shown: string, prompt: string) {
   return a === b || (n >= 12 && a.slice(0, n) === b.slice(0, n));
 }
 
-/** The selected picker row is prompt `target`, and every visible row matches its neighbour. */
-export function menuMatches(items: MenuItem[], prompts: string[], target: number) {
-  const all = [...prompts, "(current)"];
-  const first = target - items.findIndex((i) => i.selected);
-  return first >= 0 && first + items.length <= all.length && items.every((item, i) => samePrompt(item.text, all[first + i]));
+/** Only the verified, inherited prefix may lack text in this client's transcript. */
+export function menuMatches(menu: RewindMenu, prompts: string[], target: number, offset = 0) {
+  if (target < 0 || target > prompts.length || menu.selected !== offset + target || menu.total !== offset + prompts.length + 1) return false;
+  return menu.items.every((item, i) => {
+    const index = menu.first + i - offset;
+    if (index < 0) return true;
+    if (index === prompts.length) return item.text === "(current)";
+    return samePrompt(item.text, prompts[index]);
+  });
 }
 
 export class AgyIndex {
@@ -530,6 +559,22 @@ export class AgyIndex {
     try { names = fs.readdirSync(path.join(this.root, "presence")); } catch { return null; }
     const found = names.map((n) => prefix + n.replace(/\.lock$/, "")).filter((id) => id !== except && this.ownerPid(id, owners) === pid);
     return found.length === 1 ? found[0] : null;
+  }
+
+  /** AGY 1.5.14 copies USER_INPUT (14) steps on a desktop fork, but logs only subsequent turns. */
+  rewindOffset(id: string, prompts: Turn[]) {
+    const uuid = id.slice(prefix.length);
+    if (!UUID.test(uuid) || !prompts.length) return null;
+    try {
+      const file = path.join(fs.realpathSync(this.root), "conversations", `${uuid}.db`);
+      if (!fs.lstatSync(file).isFile() || fs.realpathSync(file) !== file) return null;
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        const rows = db.prepare("SELECT idx FROM steps WHERE step_type = 14 ORDER BY idx").all();
+        const offset = rows.length - prompts.length;
+        return offset >= 0 && prompts.every((p, i) => p.id === `s${rows[offset + i].idx}`) ? offset : null;
+      } finally { db.close(); }
+    } catch { return null; }
   }
 
   stepEnd(id: string) {

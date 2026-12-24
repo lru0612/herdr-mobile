@@ -51,7 +51,7 @@ export function modelPrompt(screen: string) {
   if (editor !== "" && editor !== hint) return null;
   let end = lines.length - 2;
   // Background tasks add their own status strip below the prompt.
-  if (rule.test(lines[end]) && /^\s*● \[\d\d:\d\d:\d\d\] /.test(lines[end - 1])) end -= 2;
+  if (rule.test(lines[end]) && /^  ● \S/.test(lines[end - 1])) end -= 2;
   if (!rule.test(lines[end]) || lines[end - 1] !== (editor ? `> ${editor}` : ">") || !rule.test(lines[end - 2])) return null;
   return { label: normalized(footer[2]), above: lines.slice(0, end - 2).filter(Boolean).slice(-2) };
 }

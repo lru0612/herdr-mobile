@@ -159,6 +159,7 @@ test("AGY: send and stop only through the terminal that holds the conversation, 
     calls.push({ method, params });
     if (method === "terminal.get") return terminal;
     if (method === "terminal.read") return { text: screen };
+    if (method === "terminal.send" && params.text === "卡住") screen = box("卡住");
     return method === "terminal.run" ? { address: "t9" } : method === "terminal.interrupt" ? { outcome: "stopped" } : { started };
   };
   svc.herdr.herdrApp.value = { spaces: [{ id: "sp", folder: project.path, tabs: [] }] };
@@ -194,6 +195,8 @@ test("AGY: send and stop only through the terminal that holds the conversation, 
   calls.length = 0;
   screen = `${box("")}\nRewind Conversation\n  你好\n    (just now)\n> (current)\n  [2-2 of 2 items]\nKeyboard: ↑/↓ Navigate  enter Select  esc Cancel`;
   await assert.rejects(svc.send(sid, "菜单", "demo-menu", undefined), { code: "AGY_INPUT" });
+  screen = box("未清空的回退草稿");
+  await assert.rejects(svc.send(sid, "新提问", "demo-draft", undefined), { code: "AGY_INPUT" });
   assert.ok(!calls.some((c) => c.method === "terminal.send"));
   // Nothing began and AGY's box is empty: say so, keep the text, and let the same id retry.
   screen = box("");
@@ -203,7 +206,6 @@ test("AGY: send and stop only through the terminal that holds the conversation, 
   assert.deepEqual(await svc.send(sid, "丢了", "demo-lost", undefined), { ok: true, via: "agy", started: true });
   // The text may sit in AGY's box: neither confirm nor invite a second paste.
   started = false;
-  screen = box("卡住");
   await assert.rejects(svc.send(sid, "卡住", "demo-stuck", undefined), { code: "UNCERTAIN" });
   assert.equal((await svc.send(sid, "卡住", "demo-stuck", undefined)).result?.uncertain, true);
   started = true;
@@ -273,6 +275,7 @@ test("AGY models: deduplicate IDs, require the exact effort, editor, completion 
   assert.equal(modelPrompt(modelBox("accept-edits · Alpha · high"))?.label, "alpha (high)");
   assert.equal(modelPrompt(`${modelBox("Alpha · high")}\nSwitch Model`), null);
   assert.equal(modelPrompt(modelBox("Alpha · high").replace("? for", `  ● [22:01:02] test running\n${menuRule}\n? for`))?.label, "alpha (high)");
+  assert.equal(modelPrompt(modelBox("Alpha · high").replace("? for", `  ● build(project) running\n${menuRule}\n? for`))?.label, "alpha (high)");
   assert.equal(modelCompletion(completion(exact), models[1])?.offset, 0);
   assert.equal(modelCompletion(completion(`> beta-2.1-low-1m\n  ${exact.slice(2)}`), models[1])?.offset, 1);
   assert.equal(modelCompletion(completion(exact + "-1m"), models[1]), null);
@@ -732,11 +735,26 @@ test("AGY: a nested fork inherits bounded ancestor history even before it writes
   assert.deepEqual(svc.turns(two)?.map((r) => r.text), ["请检查", "new"]);
 });
 
+test("AGY: reject missing or reordered prompts inside the logged suffix before operating a desktop fork", async (t) => {
+  const { svc, agyDir } = fixture(t, user);
+  fs.mkdirSync(path.join(agyDir, "conversations"));
+  const db = new DatabaseSync(path.join(agyDir, "conversations", `${uuid}.db`));
+  t.after(() => db.close());
+  const turns = [4, 7].map((i) => ({ id: `s${i}`, text: "again", ts: "" }));
+  assert.equal(svc.agy!.rewindOffset(sid, turns), null);
+  db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER); INSERT INTO steps VALUES (0,14),(2,14),(4,14),(5,15),(7,14)");
+  assert.equal(svc.agy!.rewindOffset(sid, turns), 2);
+  assert.equal(svc.agy!.rewindOffset(sid, turns.slice().reverse()), null);
+  db.exec("INSERT INTO steps VALUES (6,14)");
+  assert.equal(svc.agy!.rewindOffset(sid, turns), null);
+});
+
 test("AGY: rewind and fork from the phone pick a prompt only after the rows on screen match", async (t) => {
   const ask = (i: number, text: string) => line(i, "USER_INPUT", { source: "USER_EXPLICIT", content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` });
-  const long = "第二个问题：请把整个移动端的分支与回退流程重新梳理一遍，并给出可以直接执行的步骤。".repeat(4);
-  const { svc, root, agyDir, insert } = fixture(t, ask(0, "第一个问题") + line(1, "PLANNER_RESPONSE", { content: "答一" }) +
-    ask(2, long) + line(3, "PLANNER_RESPONSE", { content: "答二" }) + ask(4, "第三个") + line(5, "PLANNER_RESPONSE", { content: "答三" }));
+  const long = "第二个问题：请把整个移动端的分支与回退流程重新梳理一遍，并给出可以直接执行的步骤。".repeat(4) + "\n\n还有一行";
+  // The desktop fork inherited the first two steps, but its transcript starts at step 2.
+  const { svc, root, agyDir, insert } = fixture(t, ask(2, "第一个问题") + line(3, "PLANNER_RESPONSE", { content: "答一" }) +
+    ask(4, long) + line(5, "PLANNER_RESPONSE", { content: "答二" }) + ask(6, "第三个") + line(7, "PLANNER_RESPONSE", { content: "答三" }));
   const convs = path.join(agyDir, "conversations");
   const presence = path.join(agyDir, "presence");
   fs.mkdirSync(convs);
@@ -746,13 +764,13 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
   const open = (id: string, n: number) => {
     const d = new DatabaseSync(path.join(convs, `${id}.db`));
     dbs.push(d);
-    d.exec("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY)");
-    for (let i = 0; i < n; i++) d.exec(`INSERT INTO steps VALUES (${i})`);
+    d.exec("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER)");
+    for (let i = 0; i < n; i++) d.exec(`INSERT INTO steps VALUES (${i},${14 + i % 2})`);
     return d;
   };
   // In-place rewind operates on the parent. Fork must use a second CLI with a separate lock.
   const child = uuid.replace(/a+$/, "cccccc");
-  const agy = { id: uuid, db: open(uuid, 6), menu: -1, editor: "", extra: false, scroll: false, garbled: false };
+  const agy = { id: uuid, db: open(uuid, 8), menu: -1, editor: "", extra: false, scroll: false, garbled: false };
   const locks = path.join(root, "locks");
   const hold = (id: string) => {
     const lock = path.join(presence, `${id}.lock`);
@@ -764,20 +782,21 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
   };
   hold(uuid);
   svc.agy!.locksFile = locks;
-  const prompts = ["第一个问题", long, "第三个"];
+  const prompts = ["父会话的问题", "第一个问题", long, "第三个"];
   const rule = "─".repeat(80);
   const rows = () => [...(agy.extra ? ["系统补充的提问"] : []), ...prompts.slice(0, agy.db.prepare("SELECT count(*) AS n FROM steps").get()!.n as number / 2), "(current)"];
   const screen = () => {
     const box = [rule, `> ${agy.editor}`.trimEnd(), rule, "? for shortcuts    Gemini 4 Carbon · high"];
     if (agy.menu < 0) return ["> 第一个问题", "", ...box].join("\n");
-    return [...box.slice(0, 3), "Rewind Conversation", "", ...rows().flatMap((r, i) => [`${i === agy.menu ? ">" : " "} ${r.slice(0, 60)}`, "    (just now)", ""]),
-      ...(agy.scroll ? [`  [1-${rows().length} of ${rows().length + 4} items]`] : []), ...(agy.garbled ? ["> ?"] : []),
+    const first = agy.scroll ? 1 : 0;
+    return [...box.slice(0, 3), "Rewind Conversation", "", ...rows().slice(first).flatMap((r, i) => [`${i + first === agy.menu ? ">" : " "} ${r.slice(0, 60)}${r.length > 60 ? "..." : ""}`, "    (just now)", ""]),
+      ...(agy.scroll ? [`  [2-${rows().length} of ${rows().length} items]`] : []), ...(agy.garbled ? ["> ?"] : []),
       "Keyboard: ↑/↓ Navigate  enter Select  esc Cancel"].join("\n");
   };
   const terminal = { address: "t7", state: "live", cwd: project.path, created_ms: 1, labels: { "pi.item": sid }, foreground: { pid: 4242 }, status: { app: "antigravity", state: "done" } };
   const sent: string[] = [];
   const closed: string[] = [];
-  let typed = "", forking = false, badArg = false;
+  let typed = "", forking = false, badArg = false, changed = false;
   const second = { ...terminal, address: "t8", created_ms: 2, labels: {} as Record<string, string>,
     foreground: { pid: 5252, cwd: project.path, argv: ["agy", "--conversation", uuid] }, status: { app: "agy", state: "idle" } };
   const notice = "⚠ Conversation already open\n  ⎿  When you opened this conversation it was already open in another CLI instance on this machine. Sending messages from both may cause conflicts. Use /fork to continue here separately.\n";
@@ -831,9 +850,12 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
         typed = "";
         continue;
       }
-      if (key === "up") agy.menu--;
+      if (key === "up") {
+        agy.menu--;
+        if (changed) agy.db.exec("UPDATE steps SET step_type = 15 WHERE idx = 2");
+      }
       if (key === "esc") agy.menu = -1;
-      if (key === "ctrl+u") agy.editor = "";
+      if (key === "ctrl+u") agy.editor = agy.editor.endsWith("\n") ? agy.editor.slice(0, -1) : agy.editor.replace(/[^\n]+$/, "");
       if (key === "enter") {
         const picked = agy.menu - (agy.extra ? 1 : 0);
         agy.editor = prompts[picked];
@@ -848,33 +870,39 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
   const folder = await forkFolder(svc, sid);
   const leaf = () => svc.page(sid, null, 1)!.leafId!;
   const turns = svc.turns(sid)!;
-  assert.deepEqual(turns.map((x) => [x.id, x.text.length]), [["s0", 5], ["s2", 160], ["s4", 3]]);
+  assert.deepEqual(turns.map((x) => [x.id, x.text.length]), [["s2", 5], ["s4", 160], ["s6", 3]]);
 
   // A draft in AGY's box or a list that differs from the log stops before Enter.
   agy.editor = "半句草稿";
-  await assert.rejects(svc.branch(sid, "s5", leaf(), "rewind", true), /输入框/);
+  await assert.rejects(svc.branch(sid, "s7", leaf(), "rewind", true), /输入框/);
   agy.editor = "";
   agy.extra = true;
-  await assert.rejects(svc.branch(sid, "s4", leaf(), "rewind", false), /对不上/);
-  assert.deepEqual(sent, ["/rewind", "up", "esc"]);
-  assert.equal(svc.agy!.stepEnd(sid), 6);
+  await assert.rejects(svc.branch(sid, "s6", leaf(), "rewind", false), /对不上/);
+  assert.deepEqual(sent, ["/rewind", "esc"]);
+  assert.equal(svc.agy!.stepEnd(sid), 8);
   agy.extra = false;
   // A picker the phone cannot read is closed, never left open to swallow the next message.
   sent.length = 0;
   agy.garbled = true;
-  await assert.rejects(svc.branch(sid, "s5", leaf(), "rewind", true), { code: "AGY_MISMATCH", message: /已关闭/ });
+  await assert.rejects(svc.branch(sid, "s7", leaf(), "rewind", true), { code: "AGY_MISMATCH", message: /没有回退/ });
   assert.deepEqual(sent, ["/rewind", "esc"]);
   assert.equal(agy.menu, -1);
   agy.garbled = false;
-  // From here on the picker scrolls like a long conversation and shows its position row.
-  agy.scroll = true;
-
-  // Undo the last turn: the prompt comes back as the phone's draft, AGY's box is emptied.
+  // The screen alone is not enough: a concurrent change to the step IDs must stop Enter.
+  changed = true;
   sent.length = 0;
-  assert.deepEqual(await svc.branch(sid, "s5", leaf(), "rewind", true), { ok: true, draft: "第三个" });
+  await assert.rejects(svc.branch(sid, "s6", leaf(), "rewind", false), { code: "AGY_MISMATCH" });
+  assert.deepEqual(sent, ["/rewind", "up", "esc"]);
+  await assert.rejects(svc.branch(sid, "s6", leaf(), "fork", false), { code: "AGY_FORK", message: /分支位置/ });
+  agy.db.exec("UPDATE steps SET step_type = 14 WHERE idx = 2");
+  changed = false;
+  // Undo with the inherited prompt visible, then fork with the picker scrolled past it.
+  sent.length = 0;
+  assert.deepEqual(await svc.branch(sid, "s7", leaf(), "rewind", true), { ok: true, draft: "第三个" });
   assert.deepEqual(sent, ["/rewind", "up", "enter", "ctrl+u"]);
-  assert.equal(leaf(), "s3");
-  await assert.rejects(svc.branch(sid, "s3", leaf(), "rewind", false), /最新/);
+  assert.equal(leaf(), "s5");
+  await assert.rejects(svc.branch(sid, "s5", leaf(), "rewind", false), /最新/);
+  agy.scroll = true;
 
   // Branch before the long prompt: the new conversation inherits the log up to it.
   sent.length = 0;
@@ -896,11 +924,11 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
   assert.deepEqual(closed, ["terminal.kill", "terminal.rm"]);
   assert.deepEqual(sent, []);
   const before = svc.page(sid, null, 15);
-  const fork = await svc.branch(sid, "s2", leaf(), "fork", false);
+  const fork = await svc.branch(sid, "s4", leaf(), "fork", false);
   assert.deepEqual(fork, { ok: true, draft: long, sessionId: `antigravity:${child}` });
-  assert.deepEqual(sent, ["/fork", "/rewind", "up", "enter", "ctrl+u"]);
-  assert.equal(svc.agy!.stepEnd(sid), 4);
-  assert.deepEqual(svc.page(fork.sessionId!, null, 15)!.entries.map((e) => e.id), ["s0", "s1"]);
+  assert.deepEqual(sent, ["/fork", "/rewind", "up", "enter", "ctrl+u", "ctrl+u", "ctrl+u", "ctrl+u"]);
+  assert.equal(svc.agy!.stepEnd(sid), 6);
+  assert.deepEqual(svc.page(fork.sessionId!, null, 15)!.entries.map((e) => e.id), ["s2", "s3"]);
   assert.deepEqual(svc.page(sid, null, 15), before);
   assert.equal(svc.agy!.resolve(terminal), sid);
   assert.equal(svc.agy!.resolve(second), fork.sessionId);
@@ -912,7 +940,7 @@ test("AGY: rewind and fork from the phone pick a prompt only after the rows on s
   assert.deepEqual(folder(), [fork.sessionId, sid]);
   await svc.rescan();
   assert.deepEqual(folder(), [fork.sessionId, sid]);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(root, "agy-forks.json"), "utf8"))[child].at, 2);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, "agy-forks.json"), "utf8"))[child].at, 4);
   assert.deepEqual(closed, ["terminal.kill", "terminal.rm"], "a confirmed fork keeps its terminal");
 });
 

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 import { HistoryCache, SessionFile, leadingString, normalizeEntry, TOOL_TEXT_LIMIT } from "../server/history.ts";
-import { agyEditor, menuMatches, rewindMenu, rewindOpen, samePrompt } from "../server/agy.ts";
+import { agyEditor, menuMatches, rewindClearCount, rewindMenu, rewindOpen, samePrompt } from "../server/agy.ts";
 import { SessionIndex, sessionDirFor, parentIdOf } from "../server/session-index.ts";
 import { Hub } from "../server/hub.ts";
 import { Auth, createPairing } from "../server/auth.ts";
@@ -171,7 +171,7 @@ test("AGY screen: picker rows, the input box and matching rows against the log",
   const picker = ["", "  tok0 tok1", rule, ">", rule, "Rewind Conversation", "", "  AGYDEMO alpha", "    (just now)", "",
     "> AGYDEMO bravo", "    (just now)", "", "  (current)", "", "Keyboard: ↑/↓ Navigate  enter Select  esc Cancel", " ".repeat(120)].join("\n");
   const items = rewindMenu(picker)!;
-  assert.deepEqual(items, [{ text: "AGYDEMO alpha", selected: false }, { text: "AGYDEMO bravo", selected: true }, { text: "(current)", selected: false }]);
+  assert.deepEqual(items.items, [{ text: "AGYDEMO alpha", selected: false }, { text: "AGYDEMO bravo", selected: true }, { text: "(current)", selected: false }]);
   assert.equal(agyEditor(picker), "");
   assert.ok(menuMatches(items, ["AGYDEMO alpha", "AGYDEMO bravo"], 1));
   assert.ok(!menuMatches(items, ["AGYDEMO alpha", "AGYDEMO bravo"], 0));
@@ -180,7 +180,7 @@ test("AGY screen: picker rows, the input box and matching rows against the log",
   // A list taller than the panel shows only a window of prompts plus its scroll position (AGY 1.5.14).
   const scrolled = picker.replace("  (current)", "  (current)\n  [2-3 of 3 items]").replace("  AGYDEMO alpha\n    (just now)\n", "");
   const windowed = rewindMenu(scrolled)!;
-  assert.deepEqual(windowed.map((i) => i.text), ["AGYDEMO bravo", "(current)"]);
+  assert.deepEqual(windowed.items.map((i) => i.text), ["AGYDEMO bravo", "(current)"]);
   assert.ok(menuMatches(windowed, ["AGYDEMO alpha", "AGYDEMO bravo"], 1));
   assert.ok(rewindOpen(scrolled) && rewindOpen(picker.replace("> AGYDEMO bravo", "? 认不出的行")));
   assert.ok(!rewindOpen(rule + "\n>\n" + rule + "\n? for shortcuts"));
@@ -198,6 +198,29 @@ test("AGY screen: picker rows, the input box and matching rows against the log",
   assert.ok(samePrompt("第4个问题：请检查这一段很长的说明文字，请检查这一段\uFFFD...", "第4个问题：请检查这一段很长的说明文字，请检查这一段很长的说明文字，"));
   assert.ok(!samePrompt("第4个问题：请检查这一段很长的说明文字，请检查这一段\uFFFD...", "第5个问题：请检查这一段很长的说明文字，请检查这一段很长的"));
   assert.ok(!samePrompt("继续", "继续看看"));
+});
+
+test("AGY clears only a complete restored prompt and counts real lines, not soft wraps", () => {
+  assert.equal(rewindClearCount("开头\n换行\n\n  text\nwrapped", "开头换行\n\n  text wrapped"), 4);
+  assert.equal(rewindClearCount("开头\n换行", "开头换行"), 1);
+  assert.equal(rewindClearCount("↑ 3 more lines\n尾部", "完整提问\n尾部"), 0);
+  assert.equal(rewindClearCount("开头\n另一个草稿", "开头\n换行"), 0);
+  assert.equal(rewindClearCount("只显示开头", "只显示开头和结尾"), 0);
+});
+
+test("AGY rewind anchors a desktop fork's visible suffix by native position, not a repeated prompt", () => {
+  const screen = ["Rewind Conversation", "  parent", "> repeat", "  repeat", "  (current)", "  [31-34 of 34 items]", "Keyboard: ↑/↓ Navigate  enter Select  esc Cancel"].join("\n");
+  const menu = rewindMenu(screen)!;
+  const prompts = ["repeat", "repeat"];
+  assert.ok(menuMatches(menu, prompts, 0, 31));
+  assert.ok(!menuMatches(menu, prompts, 0, 30));
+  assert.ok(!menuMatches(menu, prompts, 1, 31));
+  assert.ok(!menuMatches(menu, ["repeat", "edited"], 0, 31));
+  assert.equal(rewindMenu(screen.replace("31-34", "30-34")), null);
+  assert.equal(rewindMenu(screen.replace("of 34", "of 33")), null);
+  const away = screen.replace("  (current)\n", "").replace("31-34", "31-33");
+  assert.ok(menuMatches(rewindMenu(away)!, prompts, 0, 31));
+  assert.ok(!menuMatches(rewindMenu(away.replace("31-33", "30-32"))!, prompts, 0, 31));
 });
 
 test("normalizeEntry hides non-display custom messages and keeps compaction", () => {
