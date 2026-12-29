@@ -4,10 +4,10 @@ import { PairView, SettingsView } from "./Pair";
 import { ProjectsView } from "./Projects";
 import { SpacesView } from "./Spaces";
 import { Agents } from "./Agents";
-import { standaloneHeight } from "./navigation";
-import { Icon } from "./icons";
+import { agentGroups, chatId, standaloneHeight } from "./navigation";
+import { AgentIcon, Icon } from "./icons";
 import { dismissToast, loadTree, startStore, useStore } from "./store";
-import { Brand, useLocal } from "./ui";
+import { ago, Brand, sessionHref, StatusDot, terminalHref, useDesktop, useLocal } from "./ui";
 import SessionView from "./Session";
 
 const TerminalView = lazy(() => import("./Terminal"));
@@ -50,7 +50,7 @@ function Toasts() {
   );
 }
 
-function Home({ tab, me, selected }: { tab: Tab; me: Me; selected: string }) {
+function Home({ tab, me, selected, switchTab }: { tab: Tab; me: Me; selected: string; switchTab?: (tab: Tab) => void }) {
   const treeError = useStore((s) => s.treeError);
   const [showAgents, setShowAgents] = useLocal("agents", true);
   const [search, setSearch] = useState<string | null>(null);
@@ -103,7 +103,13 @@ function Home({ tab, me, selected }: { tab: Tab; me: Me; selected: string }) {
       <nav className="tabs" aria-label="主导航">
         <div className="tab-track" data-tab={tab}>
           {tabs.map((t) => (
-            <a key={t.name} href={t.href} aria-current={tab === t.name ? "page" : undefined} onClick={() => setSearch(null)}>
+            <a key={t.name} href={t.href} aria-current={tab === t.name ? "page" : undefined} onClick={e => {
+              setSearch(null);
+              if (switchTab && (t.name === "projects" || t.name === "spaces") && !e.metaKey && !e.ctrlKey) {
+                e.preventDefault();
+                switchTab(t.name);
+              }
+            }}>
               <Icon name={t.icon} />{t.label}
             </a>
           ))}
@@ -113,7 +119,28 @@ function Home({ tab, me, selected }: { tab: Tab; me: Me; selected: string }) {
   );
 }
 
+function RecentSessions() {
+  const tree = useStore(s => s.tree);
+  const live = useStore(s => s.live);
+  const recent = tree && agentGroups(tree, live).recent.slice(0, 6);
+  return <main className="page desktop-start scroll">
+    <div>
+      <h1>继续对话</h1>
+      <p className="dim">从左侧选择会话，或按 <kbd>⌘ / Ctrl K</kbd> 搜索项目和消息。</p>
+      {recent?.map(({ item, title, project, time }) => {
+        const id = chatId(item);
+        return <a className="row" key={item.address} href={id ? sessionHref(id) : terminalHref(item.address)}>
+          <StatusDot status={item.status} running /><span className="title">{title}</span>
+          <span className="meta">{project}</span><span className="meta">{ago(time)}</span><AgentIcon kind={item.harness || item.app || "pi"} />
+        </a>;
+      })}
+    </div>
+  </main>;
+}
+
 function Workspace({ me }: { me: Me }) {
+  const desktop = useDesktop();
+  const [hidden, hide] = useLocal("sidebarHidden", false);
   const [route, setRoute] = useState(parseRoute);
   const [tab, setTab] = useState<Tab>(route.name === "home" ? route.value : "projects");
   const [selected, setSelected] = useState(route.name === "home" ? "" : location.hash);
@@ -122,7 +149,10 @@ function Workspace({ me }: { me: Me }) {
       const next = parseRoute();
       setRoute(next);
       if (next.name === "home") setTab(next.value);
-      else setSelected(location.hash);
+      else {
+        setTab(previous => previous === "settings" ? "projects" : previous);
+        setSelected(location.hash);
+      }
     };
     window.addEventListener("hashchange", navigate);
     startStore();
@@ -166,17 +196,20 @@ function Workspace({ me }: { me: Me }) {
   const focus = route.name === "session" ? route.value : null;
   useEffect(() => { events.setFocus(focus); }, [focus]);
 
+  const detail = route.name !== "home";
+  const showHome = !detail || (desktop && (!hidden || route.name === "terminal"));
   return (
-    <>
-      <Activity mode={route.name === "home" ? "visible" : "hidden"}>
-        <Home tab={tab} me={me} selected={selected} />
+    <div className="desk">
+      <Activity mode={showHome ? "visible" : "hidden"}>
+        <Home tab={tab} me={me} selected={selected} switchTab={desktop && detail ? setTab : undefined} />
       </Activity>
-      {route.name === "session" && <SessionView key={route.value} sid={route.value} />}
+      {desktop && !detail && tab !== "settings" && <RecentSessions />}
+      {route.name === "session" && <SessionView key={route.value} sid={route.value} desktop={desktop} sidebar={showHome} toggleSidebar={() => hide(!hidden)} />}
       <Suspense fallback={<div className="loading"><span className="spin" /> 加载中…</div>}>
         {route.name === "terminal" && <TerminalView key={route.value} address={route.value} />}
       </Suspense>
       <Toasts />
-    </>
+    </div>
   );
 }
 

@@ -364,14 +364,20 @@ export class Api {
       res.end(image.bytes);
     });
 
-    r.get("/api/sessions/:id/entries/:entryId/markdown-images/:block/:offset", async ({ req, res, params }) => {
-      this.device(req);
-      const image = /^\d{1,5}$/.test(params.block) && /^\d{1,7}$/.test(params.offset) &&
-        await svc.replyImage(params.id, params.entryId, Number(params.block), Number(params.offset));
-      if (!image) throw new HttpError(404, "IMAGE_NOT_FOUND", "图片不可用");
-      res.writeHead(200, { ...baseHeaders, "Content-Type": image.mimeType, "Content-Length": image.bytes.length });
-      res.end(image.bytes);
-    });
+    for (const kind of ["image", "file"] as const) {
+      const route = kind === "image" ? "markdown-images" : "files";
+      r.get(`/api/sessions/:id/entries/:entryId/${route}/:block/:offset`, async ({ req, res, params }) => {
+        this.device(req);
+        const asset = ID_RE.test(params.id) && ID_RE.test(params.entryId) && /^\d{1,5}$/.test(params.block) && /^\d{1,7}$/.test(params.offset) &&
+          await svc.replyAsset(params.id, params.entryId, Number(params.block), Number(params.offset), kind);
+        if (!asset && kind === "image") throw new HttpError(404, "IMAGE_NOT_FOUND", "图片不可用");
+        if (!asset) throw new HttpError(404, "PREVIEW_UNAVAILABLE", "无法预览：文件不存在、不在当前项目内、过大或格式不支持");
+        if ("bytes" in asset) {
+          res.writeHead(200, { ...baseHeaders, "Content-Type": asset.mimeType, "Content-Length": asset.bytes.length });
+          res.end(asset.bytes);
+        } else sendJson(res, 200, asset);
+      });
+    }
 
     r.get("/api/sessions/:id/live", ({ req, res, params }) => {
       this.device(req);

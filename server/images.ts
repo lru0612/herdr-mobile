@@ -20,37 +20,48 @@ export function photoBytes(image: unknown, limit = 8 * 1024 * 1024): Buffer | nu
 // The client supplies only a source offset. Resolve the actual inline link from the saved reply.
 export async function markdownImage(cwd: string, text: string, offset: number) {
   const match = /^!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^\s()<>]+))(?:\s+"[^"\n]*")?\s*\)/.exec(text.slice(offset, offset + 4096));
-  if (!match || !path.isAbsolute(cwd)) return null;
+  if (!match) return null;
   try {
     const name = decodeURIComponent((match[1] || match[2]).split(/[?#]/, 1)[0]);
-    if (/[:\\\x00-\x1f]/.test(name) || name.startsWith("//") || name.split("/").includes("..")) return null;
-    const rel = path.relative(cwd, path.resolve(cwd, name));
-    if (rel.split("/").some((part) => part.startsWith(".")) || !/\.(?:png|jpe?g|webp|gif)$/i.test(rel)) return null;
-    const root = await fs.promises.realpath(cwd);
-    if (root === "/") return null;
-    return readRaster(path.join(root, rel));
+    if (!/\.(?:png|jpe?g|webp|gif)$/i.test(name)) return null;
+    const file = await projectFile(cwd, name);
+    return file && readRaster(file);
   } catch { return null; }
 }
 
+export async function projectFile(cwd: string, name: string) {
+  if (!path.isAbsolute(cwd) || /[:\\\x00-\x1f]/.test(name) || name.startsWith("//") || name.split("/").includes("..")) return null;
+  const rel = path.relative(cwd, path.resolve(cwd, name));
+  if (!rel || rel.split("/").some(part => part.startsWith("."))) return null;
+  const root = await fs.promises.realpath(cwd).catch(() => null);
+  return root && root !== "/" ? path.join(root, rel) : null;
+}
+
 // Callers must first limit the name to the specific project or conversation.
-export async function readRaster(file: string) {
+export async function readProjectBytes(file: string, limit: number) {
   try {
     if (await fs.promises.realpath(file) !== file) return null;
     const handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     try {
       const stat = await handle.stat();
-      if (!stat.isFile() || stat.size < 16 || stat.size > 8 * 1024 * 1024) return null;
+      if (!stat.isFile() || stat.size > limit) return null;
       // Check the opened file too: a parent directory may have changed during the open.
       if (await fs.promises.realpath(`/proc/self/fd/${handle.fd}`) !== file) return null;
       const bytes = Buffer.alloc(stat.size);
       if ((await handle.read(bytes)).bytesRead !== bytes.length) return null;
-      const magic = bytes.toString("latin1", 0, 12);
-      if (magic.startsWith("\x89PNG\r\n\x1a\n")) return { bytes, mimeType: "image/png" };
-      if (magic.startsWith("\xff\xd8\xff")) return { bytes, mimeType: "image/jpeg" };
-      if (magic.startsWith("RIFF") && magic.endsWith("WEBP")) return { bytes, mimeType: "image/webp" };
-      if (/^GIF8[79]a/.test(magic)) return { bytes, mimeType: "image/gif" };
+      return bytes;
     } finally { await handle.close(); }
-  } catch { /* Missing, malformed or unreadable references show a retry in the chat. */ }
+  } catch { return null; }
+}
+
+export async function readRaster(file: string) {
+  const bytes = await readProjectBytes(file, 8 * 1024 * 1024);
+  if (!bytes || bytes.length < 16) return null;
+  const magic = bytes.toString("latin1", 0, 12);
+  if (magic.startsWith("\x89PNG\r\n\x1a\n")) return { bytes, mimeType: "image/png" };
+  if (magic.startsWith("\xff\xd8\xff")) return { bytes, mimeType: "image/jpeg" };
+  if (magic.startsWith("RIFF") && magic.endsWith("WEBP")) return { bytes, mimeType: "image/webp" };
+  if (/^GIF8[79]a/.test(magic)) return { bytes, mimeType: "image/gif" };
   return null;
 }
 

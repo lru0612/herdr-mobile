@@ -1,4 +1,7 @@
 const paths = {
+  sidebar: "M4 3.5h16a1 1 0 0 1 1 1v15a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1ZM9 4v16",
+  attach: "m20 11-9 9a6 6 0 0 1-8-8L13 2a4 4 0 0 1 6 6L9 18a2 2 0 0 1-3-3l9-9",
+  arrowUp: "M12 20V4m-7 7 7-7 7 7",
   search: "M20 20l-4.7-4.7M17.4 10.4a7 7 0 1 1-14 0 7 7 0 1 1 14 0Z",
   activity: "M2 12h4V6h3v12h4V9h3v3h6",
   photo: "M4 4h16v2h2v12h-2v2H4v-2H2V6h2zM3 16h3v-3h3v-3h3v3h3v3h2v-2h2v-2h2M16 8h1v1h-1z",

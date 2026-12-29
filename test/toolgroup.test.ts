@@ -184,6 +184,11 @@ test("use the prompt-to-report span and only confirmed structured plans", () => 
   const row = groupTurns([timed, plan, result("plan1"), final], false).rows[1];
   assert.ok(row.kind === "process" && row.complete);
   assert.deepEqual(row.plan, { done: 1, total: 2 });
+  const labeled = answer("p", { type: "toolCall", id: "p", name: "update_plan", argsTruncated: false,
+    args: JSON.stringify({ plan: [{ step: "Build", status: "completed" }, { step: "Review", status: "pending" }] }) });
+  const steps = groupTurns([labeled, result("p"), final], false).rows[0];
+  assert.ok(steps.kind === "process");
+  assert.deepEqual(steps.plan?.items, [{ text: "Build", done: true }, { text: "Review", done: false }]);
   assert.equal(row.duration, "16 分 6 秒");
   const partial = groupTurns([plan, { ...result("plan1"), isError: true }, final], false).rows[0];
   assert.ok(partial.kind === "process" && !partial.plan && !partial.duration);

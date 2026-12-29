@@ -3,6 +3,7 @@
 // back only for the page that is asked for. Appends are indexed incrementally.
 
 import type { AgyQuestion } from "./agy-questions.ts";
+import { fileSpans } from "./reply-files.ts";
 import fs from "node:fs";
 
 export const TOOL_TEXT_LIMIT = 32 * 1024;
@@ -33,7 +34,7 @@ export type Entry =
   | { kind: "custom"; id: string; ts: string; customType: string; text: string; truncated?: boolean }
   | { kind: "model"; id: string; ts: string; provider: string; modelId: string };
 
-export type Block = { type: "text"; text: string; imageSource?: { entryId: string; block: number } } | { type: "thinking"; text: string; redacted?: boolean } | { type: "toolCall"; id: string; name: string; args: string; argsTruncated: boolean; questions?: AgyQuestion[] };
+export type Block = { type: "text"; text: string; imageSource?: { entryId: string; block: number }; files?: { start: number; end: number }[] } | { type: "thinking"; text: string; redacted?: boolean } | { type: "toolCall"; id: string; name: string; args: string; argsTruncated: boolean; questions?: AgyQuestion[] };
 
 function clip(s: unknown, max: number): { text: string; truncated: boolean } {
   const t = typeof s === "string" ? s : "";
@@ -121,7 +122,9 @@ export function normalizeEntry(row: any, full = false): Entry | null {
             if (b?.type === "text") {
               const text = clip(b.text, lim).text;
               // Preserve the original block address when the phone splits a turn into timeline rows.
-              blocks.push({ type: "text", text, ...(text.includes("![") ? { imageSource: { entryId: id, block: blocks.length } } : {}) });
+              const files = !full && text.includes(".") ? fileSpans(text) : [];
+              blocks.push({ type: "text", text, ...(text.includes("![") || files.length ? { imageSource: { entryId: id, block: blocks.length } } : {}),
+                ...(files.length ? { files } : {}) });
             } else if (b?.type === "thinking") blocks.push({ type: "thinking", text: clip(b.thinking, lim).text, ...(b.redacted ? { redacted: true } : {}) });
             else if (b?.type === "toolCall") {
               let args = "";

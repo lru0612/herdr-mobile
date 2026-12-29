@@ -11,7 +11,8 @@ import { STATUS_TEXT, StatusDot, clock, go, sessionHref, terminalHref } from "./
 import { ModelPicker } from "./ModelPicker";
 import { QuestionPanel, QuestionRecord } from "./AgyQuestions";
 import { QueuedMessages } from "./QueuedMessages";
-import { Chevron, Icon } from "./icons";
+import { AgentIcon, Chevron, Icon } from "./icons";
+import { FilePreview, OpenFile } from "./FilePreview";
 import type { Block, Entry, LiveSnapshot, LiveTool, Model, Page, QueueItem, RunState, StreamBlock } from "./types";
 
 type Renderer = typeof import("./Markdown").default;
@@ -24,9 +25,9 @@ function imageBase(sid: string, source: TextBlock["imageSource"]) {
   return source && `api/sessions/${encodeURIComponent(sid)}/entries/${encodeURIComponent(source.entryId)}/markdown-images/${source.block}`;
 }
 
-function Markdown({ text, streaming, imageBase }: { text: string; streaming?: boolean; imageBase?: string }) {
+function Markdown({ text, streaming, imageBase, files }: { text: string; streaming?: boolean; imageBase?: string; files?: TextBlock["files"] }) {
   const Render = useContext(RendererContext);
-  return Render ? <Render text={text} streaming={streaming} imageBase={imageBase} /> : <div className="plain">{text}</div>;
+  return Render ? <Render text={text} streaming={streaming} imageBase={imageBase} files={files} /> : <div className="plain">{text}</div>;
 }
 
 type ToolResult = Extract<Entry, { kind: "toolResult" }>;
@@ -337,7 +338,7 @@ function ProgressNote({ sid, block }: { sid: string; block: TextBlock }) {
   }, []);
   return <div className="msg assistant progress-note">
     <div className={long && !open ? "clipped" : ""} inert={long && !open}>
-      <div ref={body}><Markdown text={block.text} imageBase={imageBase(sid, block.imageSource)} /></div>
+      <div ref={body}><Markdown text={block.text} imageBase={imageBase(sid, block.imageSource)} files={block.files} /></div>
     </div>
     {long && <button className="link" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "收起说明" : "展开说明"}<Chevron open={open} /></button>}
   </div>;
@@ -360,6 +361,12 @@ const TurnProcess = memo(function TurnProcess({ row, select, ...props }: StepPro
   return <div className="msg process">
     {row.complete ? <button className="process-head" aria-expanded={open} onClick={() => setOpen(!open)}>{summary}<Chevron open={open} /></button>
       : <div className="trail-head">{summary}</div>}
+    {row.plan?.items && <details className="step-list" open={row.plan.items.length <= 6}>
+      <summary><Icon name="checklist" size={16} /><b>步骤</b> {row.plan.done}/{row.plan.total} 完成<Icon name="chevron" size={14} /></summary>
+      <ol>{row.plan.items.map((item, i) => <li key={i}>
+        {item.done ? <><Icon name="check" size={15} /><s>{item.text}</s></> : <><span className="dot dot-idle" />{item.text}</>}
+      </li>)}</ol>
+    </details>}
     {show && <div className="process-steps">
       {steps.map((e) => {
         if (e.kind === "tools") return <ToolSegment key={e.id} run={e} complete={row.complete} {...props} />;
@@ -391,7 +398,7 @@ function AssistantBlocks({ sid, blocks, results, tools, streaming, ts }: StepPro
       {blocks.map((b: any, i) => {
         if (!b) return null;
         const kind = b.type ?? b.kind;
-        if (kind === "text") return b.text?.trim() ? <Markdown key={i} text={b.text} streaming={streaming && i === blocks.length - 1} imageBase={imageBase(sid, b.imageSource)} /> : null;
+        if (kind === "text") return b.text?.trim() ? <Markdown key={i} text={b.text} streaming={streaming && i === blocks.length - 1} imageBase={imageBase(sid, b.imageSource)} files={b.files} /> : null;
         if (kind === "thinking") return b.redacted ? null : <Thinking key={i} text={b.text ?? ""} streaming={streaming && i === blocks.length - 1} />;
         if (kind === "toolCall") {
           const live = tools.get(b.id);
@@ -518,7 +525,8 @@ function uuid(): string {
 
 type ReloadState = "pending" | "done" | { error: string } | null;
 
-const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge, starting, onSent, onReload, onQueue, restored }: {
+const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge, starting, onSent, onReload, onQueue, restored, desktop, modelButton }: {
+  desktop: boolean; modelButton?: React.ReactNode;
   sid: string; running: boolean; imageInput?: boolean; agy: boolean; bridge: boolean; starting: boolean; onSent: () => void; onQueue: (items: QueueItem[]) => void;
   onReload: (state: ReloadState) => void;
   restored: { text: string; replace?: string } | null;
@@ -690,8 +698,13 @@ const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge,
         <button className="icon-btn add-photo" aria-label="添加图片" title={imageInput ? "拍照或选择图片" : unavailable}
           disabled={starting || busy || preparing || photos.length >= MAX_PHOTOS}
           onClick={() => imageInput ? picker.current?.click() : setShowHint(true)}>
-          <Icon name="photo" size={22} />
+          <Icon name={desktop ? "attach" : "photo"} size={desktop ? 18 : 22} />
         </button>
+        {desktop && <div className="compose-tools">
+          <span className="engine"><AgentIcon kind={agy ? "antigravity" : "pi"} />{agy ? "Antigravity" : "pi"}</span>
+          {modelButton}
+          <span className="send-hint">⌘ / Ctrl ↵ 发送</span>
+        </div>}
         <textarea ref={input} value={text} rows={1} aria-label="消息" placeholder={photos.length ? agy ? "默认发送：请看图。" : "添加说明（可选）" : prompt} onChange={(e) => setText(e.target.value)}
           onPaste={(e) => {
             const files = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith("image/"));
@@ -707,7 +720,7 @@ const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge,
             }
           }} />
         <button className="send" aria-label="发送" disabled={!canSend} onClick={send}>
-          {busy ? <span className="spin" /> : <Icon name="up" size={20} />}
+          {busy ? <span className="spin" /> : <Icon name={desktop ? "arrowUp" : "up"} size={20} />}
         </button>
       </div>
     </div>
@@ -735,7 +748,25 @@ function ConversationSkeleton() {
   return <div className="skeleton" role="status" aria-label="读取会话"><i /><i /><i /><i /></div>;
 }
 
-export default function SessionView({ sid }: { sid: string }) {
+export default function SessionView({ sid, desktop, sidebar, toggleSidebar }: {
+  sid: string; desktop: boolean; sidebar: boolean; toggleSidebar: () => void;
+}) {
+  const [preview, setPreview] = useState<string | null>(null);
+  const fileTrigger = useRef<HTMLElement | null>(null);
+  const previewAnchor = useRef<number | null>(null);
+  const openFile = useCallback((url: string, trigger: HTMLElement) => {
+    fileTrigger.current = trigger;
+    previewAnchor.current = trigger.getBoundingClientRect().top;
+    setPreview(url);
+  }, []);
+  const closeFile = useCallback(() => {
+    const trigger = fileTrigger.current;
+    if (trigger?.isConnected) {
+      previewAnchor.current = trigger.getBoundingClientRect().top;
+      trigger.focus({ preventScroll: true });
+    }
+    setPreview(null);
+  }, []);
   const [renderer, setRenderer] = useState(() => loadedRenderer);
   useEffect(() => {
     if (loadedRenderer) return;
@@ -813,6 +844,17 @@ export default function SessionView({ sid }: { sid: string }) {
     setUnread(false);
   }, []);
   const previousTop = useRef(0);
+  useLayoutEffect(() => {
+    const trigger = fileTrigger.current, top = previewAnchor.current, el = listRef.current;
+    previewAnchor.current = null;
+    if (!desktop || !el || !trigger?.isConnected || top == null) return;
+    const bounds = el.getBoundingClientRect();
+    if (top < bounds.top || top > bounds.bottom) return;
+    el.scrollTop += trigger.getBoundingClientRect().top - top;
+    previousTop.current = el.scrollTop;
+    reading.current = el.scrollHeight - el.scrollTop - el.clientHeight > 10;
+    setAway(reading.current);
+  }, [preview, desktop]);
   const canPage = !starting && !busy && !d.loading && !d.loadingOlder && !d.error && d.hasMore && d.entries.length > 0;
   const hasPrompt = useMemo(() => d.entries.some((e) => e.kind === "user"), [d.entries]);
   const earlier = useCallback(() => {
@@ -986,29 +1028,40 @@ export default function SessionView({ sid }: { sid: string }) {
     }
   }
 
+  const modelButton = (agy ? !!live : live?.bridge || d.run?.model) && (
+    <button className="model-chip" disabled={agy && (active || !!busy)} onClick={() => setChoosingModel(true)} aria-label="切换模型" aria-haspopup="dialog" aria-expanded={choosingModel}>
+      <span className="model-name">{model?.name || model?.id || "选择模型"}</span>
+      <span className="model-caret" aria-hidden="true" />
+    </button>
+  );
+  const recap = turns.find(t => t.id === currentTurn) ?? turns.at(-1);
   return (
+    <OpenFile.Provider value={openFile}>
     <div className="page session-page">
       <header className="bar">
-        <button className="icon-btn" aria-label="返回" onClick={() => (history.length > 1 ? history.back() : go("#/"))}>
+        {desktop ? <button className="icon-btn" aria-label={sidebar ? "收起侧栏" : "展开侧栏"} aria-expanded={sidebar} onClick={toggleSidebar}>
+          <Icon name="sidebar" size={19} />
+        </button> : <button className="icon-btn" aria-label="返回" onClick={() => (history.length > 1 ? history.back() : go("#/"))}>
           <Icon name="chevron" className="back" size={21} />
-        </button>
+        </button>}
+        {desktop && <>
+          <StatusDot status={status} running={!!live} />
+          {treeSession && <span className="crumb">{treeSession.p.name}</span>}
+        </>}
         <div className="bar-title">
           <div className="t">{title}</div>
           <div className="s">
-            <StatusDot status={status} running={Boolean(live)} />
-            {agy && <span className="agy-label">AGY</span>}
-            {treeSession?.p.name && <span className="session-project">{treeSession.p.name}</span>}
+            {!desktop && <StatusDot status={status} running={Boolean(live)} />}
+            {!desktop && agy && <span className="agy-label">AGY</span>}
+            {!desktop && treeSession?.p.name && <span className="session-project">{treeSession.p.name}</span>}
             {launch ? (launch.error ? "未能启动" : "正在启动 pi…") : live ? (status ? STATUS_TEXT[status] : "运行中") : tree ? "未运行" : "连接中"}
             {d.loading && d.entries.length > 0 && <span className="spin" aria-label="正在同步" />}
             {!launch && !agy && live && !live.bridge && <span className="dim"> · 重开会话可启用实时流</span>}
-            {(agy ? !!live : live?.bridge || d.run?.model) && (
-              <button className="model-chip" disabled={agy && (active || !!busy)} onClick={() => setChoosingModel(true)} aria-label="切换模型" aria-haspopup="dialog" aria-expanded={choosingModel}>
-                <span className="model-name">{model?.name || model?.id || "选择模型"}</span>
-                <span className="model-caret" aria-hidden="true" />
-              </button>
-            )}
+            {!desktop && modelButton}
           </div>
         </div>
+        {desktop && treeSession?.s.parent && <span className="session-tag"><Icon name="fork" size={14} />分支</span>}
+        {desktop && <span className="session-tag"><AgentIcon kind={agy ? "antigravity" : "pi"} />{agy ? "AGY" : "pi"}</span>}
         {live && (
           <a className="icon-btn" href={terminalHref(live.address)} title="终端">
             <Icon name="terminal" size={21} />
@@ -1027,6 +1080,11 @@ export default function SessionView({ sid }: { sid: string }) {
       )}
       {busy && !menu && <div className="banner" role="status">{busy}</div>}
       {actionErr && <div className="error-box small">{actionErr}</div>}
+      {desktop && recap && <button className="recap" title="定位到本轮提问" onClick={() => jumpTo(recap.id, true)}>
+        <Icon name="clock" size={15} /><b>对话概览</b><span>{turns.length} 轮</span>
+        <span className="recap-text">{recap.text || "图片提问"}</span>
+        <Icon name="up" size={13} />
+      </button>}
       <div className="transcript">
         <div className="chat" ref={listRef} onScroll={onScroll} aria-busy={d.loadingOlder}>
           <div className="messages" onClickCapture={keepDisclosure}>
@@ -1070,7 +1128,7 @@ export default function SessionView({ sid }: { sid: string }) {
       {agy && live && status === "blocked" ? (
         question && question.type === "toolCall" ? <QuestionPanel key={question.id} sid={sid} address={live.address} /> :
           <div className="banner">AGY 等待操作<a className="btn" href={terminalHref(live.address)}>打开终端</a></div>
-      ) : live || launch || reloading ? <Composer sid={sid} restored={restored} running={running} agy={agy} starting={!!launch || busy !== null} bridge={!agy && !!live?.bridge} imageInput={agy || (live?.bridge ? d.run?.model?.imageInput : undefined)} onSent={bottom} onReload={setReloadState} onQueue={acceptQueue} /> : !d.loading && tree && (
+      ) : live || launch || reloading ? <Composer sid={sid} desktop={desktop} modelButton={modelButton} restored={restored} running={running} agy={agy} starting={!!launch || busy !== null} bridge={!agy && !!live?.bridge} imageInput={agy || (live?.bridge ? d.run?.model?.imageInput : undefined)} onSent={bottom} onReload={setReloadState} onQueue={acceptQueue} /> : !d.loading && tree && (
         <div className="resume"><span>会话未运行</span><button className="btn primary" disabled={resuming} onClick={resume}>{resuming ? "启动中…" : "继续会话"}</button></div>
       )}
       {menu && (() => {
@@ -1081,5 +1139,7 @@ export default function SessionView({ sid }: { sid: string }) {
       {choosingModel && <ModelPicker sid={sid} current={model ?? null} onClose={() => setChoosingModel(false)}
         onCurrent={agy ? setAgyModel : undefined} onSelected={agy ? setAgyModel : modelSelected} />}
     </div>
+    {preview && renderer && <FilePreview key={preview} url={preview} desktop={desktop} render={renderer} close={closeFile} />}
+    </OpenFile.Provider>
   );
 }

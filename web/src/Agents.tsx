@@ -7,7 +7,7 @@ import type { Status } from "./types";
 
 const labels: Record<Status, string> = { blocked: "待处理", error: "出错", working: "运行", done: "完成", idle: "空闲" };
 
-const wideScreen = matchMedia("(min-width: 840px)");
+const wideScreen = matchMedia("(min-width: 840px) and (max-width: 1023px)");
 
 function ResizeHandle({ count }: { count: number }) {
   const [wide, setWide] = useState(wideScreen.matches);

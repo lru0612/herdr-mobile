@@ -84,7 +84,7 @@ export interface Tree {
 export type AgyQuestion = { question: string; options: string[]; is_multi_select?: boolean };
 
 export type Block =
-  | { type: "text"; text: string; imageSource?: { entryId: string; block: number } }
+  | { type: "text"; text: string; imageSource?: { entryId: string; block: number }; files?: { start: number; end: number }[] }
   | { type: "thinking"; text: string; redacted?: boolean }
   | { type: "toolCall"; id: string; name: string; args: string; argsTruncated: boolean; questions?: AgyQuestion[] };
 

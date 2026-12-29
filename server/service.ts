@@ -22,6 +22,7 @@ import { Dedupe } from "./dedupe.ts";
 import { MobileQueue } from "./mobile-queue.ts";
 import { TerminalStream, type TermSink } from "./terminal-stream.ts";
 import { markdownImage, photoBytes, type Photo } from "./images.ts";
+import { replyFile } from "./reply-files.ts";
 import { HttpError } from "./http.ts";
 import { ORG_DOC, applyOrgOp, getOrg, type OrgDoc } from "./org-store.ts";
 import { Push } from "./push.ts";
@@ -493,7 +494,7 @@ export class Service {
     return bytes ? { bytes, mimeType: image.mimeType } : null;
   }
 
-  replyImage(sessionId: string, entryId: string, block: number, offset: number) {
+  replyAsset(sessionId: string, entryId: string, block: number, offset: number, kind: "image" | "file") {
     const agy = isAgy(sessionId);
     const meta = agy ? this.agy?.byId.get(sessionId) : this.index.byId.get(sessionId);
     if (!meta || !this.projects.some((p) => p.path === meta.cwd)) return null;
@@ -504,7 +505,8 @@ export class Service {
     }
     const entry = this.entryFull(sessionId, entryId);
     const b = entry?.kind === "assistant" && entry.blocks[block];
-    return b && b.type === "text" ? markdownImage(meta.cwd, b.text, offset) : null;
+    if (!b || b.type !== "text") return null;
+    return kind === "image" ? markdownImage(meta.cwd, b.text, offset) : replyFile(meta.cwd, b.text, offset);
   }
 
   entryFull(sessionId: string, entryId: string): Entry | null {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import type { Status } from "./types";
 
 export const STATUS_TEXT: Record<Status, string> = { idle: "空闲", working: "运行中", blocked: "需要处理", done: "已完成", error: "出错" };
@@ -97,6 +97,13 @@ export function useLocal<T>(key: string, initial: T): [T, (v: T) => void] {
     },
   ];
 }
+
+const desktop = matchMedia("(min-width: 1024px)");
+function onWidthChange(notify: () => void) {
+  desktop.addEventListener("change", notify);
+  return () => desktop.removeEventListener("change", notify);
+}
+export const useDesktop = () => useSyncExternalStore(onWidthChange, () => desktop.matches);
 
 export function go(hash: string) {
   if (location.hash !== hash) location.hash = hash;

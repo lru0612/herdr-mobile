@@ -5,7 +5,8 @@ type Result = Extract<Entry, { kind: "toolResult" }>;
 type Calls = { steps: Entry[]; names: string[]; failed: number };
 export type ToolRun = Calls & { kind: "tools"; id: string };
 export type ProcessRow = Calls & {
-  kind: "process"; id: string; complete: boolean; duration: string; plan?: { done: number; total: number };
+  kind: "process"; id: string; complete: boolean; duration: string;
+  plan?: { done: number; total: number; items?: { text: string; done: boolean }[] };
 };
 
 export function toolKind(name: string) {
@@ -72,7 +73,9 @@ function planProgress(args: string) {
   const raw = a?.steps ?? a?.plan;
   const steps = typeof raw === "string" ? parseArgs(raw) : raw;
   if (!Array.isArray(steps) || !steps.length || !steps.every((s) => typeof s?.status === "string")) return;
-  return { done: steps.filter((s) => s.status === "done" || s.status === "completed").length, total: steps.length };
+  const items = steps.map(s => ({ text: s.step ?? s.title ?? s.description ?? s.text, done: s.status === "done" || s.status === "completed" }));
+  return { done: items.filter(s => s.done).length, total: steps.length,
+    ...(items.every(s => typeof s.text === "string" && s.text.trim()) ? { items } : {}) };
 }
 
 // Short live runs stay inline. A long run keeps just the latest active tool below its summary.
