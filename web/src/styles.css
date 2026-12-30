@@ -296,7 +296,7 @@ button.row:active, .row:has(> a:active), a.row:active, .tabs a:active, .icon-btn
 .msg.assistant { width: 100%; }
 .md a { overflow-wrap: anywhere; }
 .md :not(pre) > code {
-  padding: .12em .34em; border-radius: 5px; background: #494a4c; color: #faf9f6;
+  padding: .06em .26em; border-radius: 4px; background: #a66a2417; color: #684528;
   overflow-wrap: anywhere; -webkit-box-decoration-break: clone; box-decoration-break: clone;
 }
 .chat-empty { display: grid; justify-items: center; gap: 10px; padding-top: 20dvh; }
@@ -461,13 +461,12 @@ pre.out { color: var(--text); }
   font-variant-numeric: tabular-nums; color: var(--text); overflow-wrap: normal; text-autospace: no-autospace;
 }
 .md th, .md td { min-width: 6.6em; padding: 9px 11px; background: var(--surface); line-break: strict; text-wrap: pretty; }
-.md th { background: #353638; color: #faf9f6; font-weight: 600; text-align: left; text-wrap: balance; }
-.md th :is(a, .file-link) { color: inherit; background: transparent; }
+.md th { background: #a26a281f; color: #573f2a; font-weight: 600; text-align: left; text-wrap: balance; }
 .md td { border-top: 1px solid var(--line); }
 .md td:first-child { color: var(--ink); }
 /* Keep a metric or identifier on one line; a very long one scrolls with the table. */
 .md table :not(pre) > code {
-  white-space: nowrap; font-size: .94em; line-height: 1.45; padding-block: .06em;
+  white-space: nowrap; font-size: .94em; line-height: 1.45; padding: 0; background: transparent;
 }
 .md table:has(th:nth-child(5)) :is(th, td):first-child { min-width: 8.5em; }
 @media (hover: hover) {
