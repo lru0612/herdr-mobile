@@ -1,4 +1,4 @@
-import { Activity, lazy, Suspense, useEffect, useLayoutEffect, useState } from "react";
+import { Activity, lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, ApiError, events } from "./api";
 import { PairView, SettingsView } from "./Pair";
 import { ProjectsView } from "./Projects";
@@ -138,9 +138,58 @@ function RecentSessions() {
   </main>;
 }
 
+function SideResizer({ width, save }: { width: number; save: (w: number) => void }) {
+  const drag = useRef<{ id: number; x: number; start: number; desk: HTMLElement; value: number } | null>(null);
+  const limits = () => {
+    const desk = document.querySelector<HTMLElement>(".desk") ?? document.documentElement;
+    return { min: 220, max: Math.max(260, Math.min(560, (desk.clientWidth || innerWidth) - 560)) };
+  };
+  const apply = (v: number) => document.querySelector<HTMLElement>(".desk")?.style.setProperty("--side", `${v}px`);
+  return <div className="side-resizer" role="separator" aria-label="调整侧栏宽度" aria-orientation="vertical" tabIndex={0}
+    aria-valuenow={Math.round(width)} aria-valuemin={220} aria-valuemax={limits().max}
+    title="拖动调整侧栏宽度，双击恢复默认"
+    onDoubleClick={() => { apply(0); save(0); }}
+    onPointerDown={(e) => {
+      if (!e.isPrimary || e.button !== 0 || drag.current) return;
+      const desk = e.currentTarget.parentElement as HTMLElement;
+      const start = desk.querySelector<HTMLElement>(":scope > .home")!.getBoundingClientRect().width;
+      drag.current = { id: e.pointerId, x: e.clientX, start, desk, value: start };
+      e.currentTarget.setPointerCapture(e.pointerId);
+      desk.classList.add("resizing");
+      document.body.classList.add("resizing");
+    }}
+    onPointerMove={(e) => {
+      const d = drag.current;
+      if (!d || e.pointerId !== d.id) return;
+      const { min, max } = limits();
+      d.value = Math.round(Math.max(min, Math.min(max, d.start + e.clientX - d.x)));
+      d.desk.style.setProperty("--side", `${d.value}px`);
+    }}
+    onPointerUp={finish} onPointerCancel={finish} onLostPointerCapture={finish}
+    onKeyDown={(e) => {
+      const { min, max } = limits();
+      const now = document.querySelector<HTMLElement>(".desk > .home")?.getBoundingClientRect().width ?? width;
+      const next = e.key === "ArrowLeft" ? now - 16 : e.key === "ArrowRight" ? now + 16 : e.key === "Home" ? min : e.key === "End" ? max : null;
+      if (next === null) return;
+      e.preventDefault();
+      const v = Math.round(Math.max(min, Math.min(max, next)));
+      apply(v); save(v);
+    }}>
+  </div>;
+  function finish(e: React.PointerEvent<HTMLDivElement>) {
+    const d = drag.current;
+    if (!d || e.pointerId !== d.id) return;
+    drag.current = null;
+    d.desk.classList.remove("resizing");
+    document.body.classList.remove("resizing");
+    if (Math.abs(d.value - d.start) >= 1) save(d.value);
+  }
+}
+
 function Workspace({ me }: { me: Me }) {
   const desktop = useDesktop();
   const [hidden, hide] = useLocal("sidebarHidden", false);
+  const [side, setSide] = useLocal("side.width", 0);
   const [route, setRoute] = useState(parseRoute);
   const [tab, setTab] = useState<Tab>(route.name === "home" ? route.value : "projects");
   const [selected, setSelected] = useState(route.name === "home" ? "" : location.hash);
@@ -199,10 +248,11 @@ function Workspace({ me }: { me: Me }) {
   const detail = route.name !== "home";
   const showHome = !detail || (desktop && (!hidden || route.name === "terminal"));
   return (
-    <div className="desk">
+    <div className="desk" style={desktop && side > 0 ? { "--side": `${side}px` } as React.CSSProperties : undefined}>
       <Activity mode={showHome ? "visible" : "hidden"}>
         <Home tab={tab} me={me} selected={selected} switchTab={desktop && detail ? setTab : undefined} />
       </Activity>
+      {desktop && showHome && tab !== "settings" && <SideResizer width={side || 300} save={setSide} />}
       {desktop && !detail && tab !== "settings" && <RecentSessions />}
       {route.name === "session" && <SessionView key={route.value} sid={route.value} desktop={desktop} sidebar={showHome} toggleSidebar={() => hide(!hidden)} />}
       <Suspense fallback={<div className="loading"><span className="spin" /> 加载中…</div>}>

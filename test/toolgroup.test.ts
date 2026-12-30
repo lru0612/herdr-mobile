@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { collapsedSteps, duration, groupSteps, groupTurns, toolKind, toolSummary } from "../web/src/toolgroup.ts";
+import { changedFiles, clusterCalls, collapsedSteps, duration, groupSteps, groupTurns, lineChanges, summarize, toolKind, toolSummary } from "../web/src/toolgroup.ts";
 import type { Block, Entry } from "../web/src/types.ts";
 
 const user = (id: string): Entry => ({ kind: "user", id, ts: "", text: "hi", images: 0 });
@@ -194,4 +194,66 @@ test("use the prompt-to-report span and only confirmed structured plans", () => 
   assert.ok(partial.kind === "process" && !partial.plan && !partial.duration);
   assert.equal(duration(-1), "");
   assert.equal(duration(320), "<1 秒");
+});
+
+test("line changes count whole lines after common head and tail, and report approximation", () => {
+  assert.deepEqual(lineChanges("a\nb\nc", "a\nB\nc"), { added: 1, removed: 1, exact: true });
+  assert.deepEqual(lineChanges("", "x\ny"), { added: 2, removed: 0, exact: true });
+  assert.deepEqual(lineChanges("only", ""), { added: 0, removed: 1, exact: true });
+  assert.deepEqual(lineChanges("same", "same"), { added: 0, removed: 0, exact: true });
+  // A long, unrelated block is reported without the quadratic table.
+  const big = Array.from({ length: 600 }, (_, i) => `old ${i}`).join("\n");
+  const next = Array.from({ length: 600 }, (_, i) => `new ${i}`).join("\n");
+  assert.deepEqual(lineChanges(big, next), { added: 600, removed: 600, exact: false });
+});
+
+test("changed files read pi, AGY and patch arguments without showing content", () => {
+  assert.deepEqual(changedFiles(JSON.stringify({ path: "/a/b.ts", oldText: "x\ny", newText: "x" }), "edit"),
+    [{ path: "/a/b.ts", name: "b.ts", added: 0, removed: 1, exact: true }]);
+  assert.deepEqual(changedFiles(JSON.stringify({ Path: "/p/r.md", Target: "a\nb", Replacement: "a\nb\nc" }), "edit_file"),
+    [{ path: "/p/r.md", name: "r.md", added: 1, removed: 0, exact: true }]);
+  assert.deepEqual(changedFiles(JSON.stringify({ Path: "/p/n.md", Content: "1\n2" }), "write_file"),
+    [{ path: "/p/n.md", name: "n.md", added: 2, removed: 0, exact: true }]);
+  assert.deepEqual(changedFiles(JSON.stringify({ path: "/p/e.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c\nd", newText: "c" }] }), "edit"),
+    [{ path: "/p/e.ts", name: "e.ts", added: 1, removed: 2, exact: true }]);
+  const patch = JSON.stringify({ input: "*** Begin Patch\n*** Update File: /p/a.ts\n-x\n+y\n*** Add File: /p/b.ts\n+z\n*** End Patch" });
+  assert.deepEqual(changedFiles(patch, "apply_patch").map((c) => [c.name, c.added, c.removed]), [["a.ts", 1, 1], ["b.ts", 1, 0]]);
+  assert.deepEqual(changedFiles('{"path":"/p/x.ts","oldTex', "edit"), []);
+  assert.deepEqual(changedFiles(JSON.stringify({ path: "/p/x.ts", content: "z" }), "read"), []);
+});
+
+test("the digest groups calls by kind and lists distinct files", () => {
+  const edit = answer("edit", { type: "toolCall", id: "e1", name: "edit", argsTruncated: false, args: JSON.stringify({ path: "/p/a.ts", oldText: "one", newText: "two" }) });
+  const read = answer("read", call("r1"), { type: "toolCall", id: "r2", name: "read", argsTruncated: false, args: JSON.stringify({ path: "/p/a.ts" }) });
+  const results = new Map([["e1", { ...result("e1"), toolName: "edit" }], ["r1", result("r1")], ["r2", { ...result("r2"), toolName: "read" }]]);
+  const digest = summarize([edit, read, answer("cmd", { type: "toolCall", id: "c1", name: "run_command", argsTruncated: false, args: "{}" })], results);
+  assert.deepEqual(digest.parts.map((p) => [p.group, p.count]), [["编辑", 1], ["命令", 1], ["读取", 2]]);
+  assert.deepEqual(digest.parts[2].lines, ["a.ts"]);
+  assert.deepEqual(digest.changes.map((c) => [c.name, c.added, c.removed]), [["a.ts", 1, 1]]);
+  // An unpaired call still counts; only a returned edit can be measured.
+  assert.equal(summarize([edit], new Map()).changes.length, 0);
+});
+
+test("adjacent same-kind calls fold into one line and keep order across kinds", () => {
+  const steps = [answer("1", call("1")), answer("2", call("2")), answer("3", call("3")),
+    answer("4", { type: "toolCall", id: "4", name: "run_command", argsTruncated: false, args: JSON.stringify({ CommandLine: "npm test" }) })];
+  const results = new Map([["1", result("1")], ["2", result("2")], ["3", { ...result("3"), isError: true }], ["4", { ...result("4"), toolName: "run_command" }]]);
+  const out = clusterCalls(steps, results, new Map());
+  assert.equal(out.length, 2);
+  const cluster = out[0];
+  assert.ok(cluster.kind === "cluster");
+  assert.equal(cluster.count, 3);
+  assert.equal(cluster.failed, 1);
+  assert.equal(cluster.steps.length, 3);
+  assert.deepEqual(out[1], steps[3]);
+  // A single call stays a plain row, so no pointless disclosure appears.
+  assert.deepEqual(clusterCalls([steps[3]], results, new Map()), [steps[3]]);
+  // Thinking starts a new group even between identical calls.
+  const thought = answer("t", { type: "thinking", text: "x" }, call("5"));
+  const split = clusterCalls([steps[0], thought], new Map([["1", result("1")], ["5", result("5")]]), new Map());
+  assert.deepEqual(split.map((e) => e.kind), ["assistant", "assistant"]);
+  // A running call inside a cluster marks the batch as running.
+  const live = new Map([["1", { toolCallId: "1", name: "read", args: "{}", output: "", startedAt: 1, truncated: false }]]);
+  const liveOut = clusterCalls([steps[0], steps[1]], new Map([["1", result("1")]]), live);
+  assert.ok(liveOut[0].kind === "cluster" && liveOut[0].running);
 });

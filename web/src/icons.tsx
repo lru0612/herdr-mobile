@@ -1,3 +1,5 @@
+import { useDesktop } from "./ui";
+
 const paths = {
   sidebar: "M4 3.5h16a1 1 0 0 1 1 1v15a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1ZM9 4v16",
   attach: "m20 11-9 9a6 6 0 0 1-8-8L13 2a4 4 0 0 1 6 6L9 18a2 2 0 0 1-3-3l9-9",
@@ -36,16 +38,37 @@ const paths = {
   copy: "M8 8h12v13H8zM4 16H3V3h12v1",
 };
 
+// Smooth outlines for the desktop web, where the phone's stepped glyphs render unevenly at small sizes.
+const smooth: Partial<Record<keyof typeof paths, string>> = {
+  tree: "M4 6h16M4 12h16M4 18h10",
+  spaces: "M12 3 3 8v8l9 5 9-5V8zM3 8l9 5 9-5M12 13v8",
+  sparkle: "M12 3.5 14 10l6.5 2-6.5 2-2 6.5-2-6.5L3.5 12 10 10z",
+  activity: "M3 12h4l3-7 4 14 3-7h4",
+  photo: "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15.5 8.5h.01",
+  up: "M12 20V4m-6 6 6-6 6 6",
+  backspace: "M9 5h11a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H9l-6-7zM12 9l6 6m0-6-6 6",
+};
+
 export function Icon({ name, size = 18, className }: { name: keyof typeof paths; size?: number; className?: string }) {
+  const desktop = useDesktop();
   const pixel = ["tree", "spaces", "sparkle", "activity", "photo", "up", "backspace"].includes(name);
+  const d = desktop && smooth[name] || paths[name];
+  const sharp = pixel && !desktop;
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={name === "more" ? 2.6 : pixel ? 2 : 1.75} strokeLinecap={pixel ? "square" : "round"} strokeLinejoin={pixel ? "miter" : "round"} className={className} aria-hidden="true">
-      <path d={paths[name]} />
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={name === "more" ? 2.6 : sharp ? 2 : 1.7} strokeLinecap={sharp ? "square" : "round"} strokeLinejoin={sharp ? "miter" : "round"} className={className} aria-hidden="true">
+      <path d={d} />
     </svg>
   );
 }
 
 export function FolderIcon({ open, nested = false }: { open: boolean; nested?: boolean }) {
+  const desktop = useDesktop();
+  if (desktop) {
+    const s = nested ? 15 : 17;
+    return <svg width={s} height={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={open ? "M3 7a2 2 0 0 1 2-2h4l2 2h5a2 2 0 0 1 2 2v1M3 7v11a2 2 0 0 0 2 2h13l3-10H6L3 20" : "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"} />
+    </svg>;
+  }
   return <svg width={nested ? 17 : 20} height={nested ? 17 : 20} viewBox="0 0 20 20" shapeRendering="crispEdges" aria-hidden="true">
     <path fill="#3c7391" d="M1 4h1V3h6v1h2v1h8v1h1v10h-1v1H2v-1H1z" />
     <path fill="#a8cddb" d="M2 4h6v1h2v1h8v9H2z" />
@@ -60,8 +83,17 @@ export function Chevron({ open }: { open: boolean }) {
 }
 
 export function AgentIcon({ kind }: { kind: string }) {
-  if (kind === "antigravity" || kind === "agy" || kind === "gemini") return <span className="spectrum" role="img" aria-label={kind} />;
+  const desktop = useDesktop();
+  if (kind === "antigravity" || kind === "agy" || kind === "gemini") {
+    if (!desktop) return <span className="spectrum" role="img" aria-label={kind} />;
+    return <svg className="agy-mark" width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" role="img" aria-label={kind}>
+      <path d="M2.5 12 7 2l4.5 10M4.3 8.5h5.4" />
+    </svg>;
+  }
   if (kind !== "pi") return <span className="agent-kind">{kind}</span>;
+  if (desktop) return <svg className="pi-mark" width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" role="img" aria-label="Pi">
+    <path d="M2 4.5h10M5 4.5v7M9 4.5v5.5" />
+  </svg>;
   return (
     <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" role="img" aria-label="Pi">
       <path fillRule="evenodd" d="M1 1h9v6h3v6h-3V9H4v4H1Zm3 3v2h3V4Z" />

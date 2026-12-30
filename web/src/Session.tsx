@@ -1,7 +1,7 @@
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, events } from "./api";
 import { appendNew, forgetTail, mergeTail, olderBatch, PAGE_SIZE, recentTail, rememberTail, visibleEntries } from "./transcript";
-import { collapsedSteps, duration, groupSteps, groupTurns, parseArgs, toolKind, toolSummary, type ProcessRow, type ToolRun } from "./toolgroup";
+import { changedFiles, clusterCalls, collapsedSteps, digestLabel, duration, groupSteps, groupTurns, parseArgs, summarize, toolKind, toolSummary, type CallGroup, type ProcessRow, type ToolRun } from "./toolgroup";
 import { MAX_PHOTOS, Picture, preparePhoto, type Photo } from "./Photos";
 import { isAgySession } from "./navigation";
 import { loadTree, toast, trackLaunch, useStore } from "./store";
@@ -261,40 +261,132 @@ function FullText({ sid, entryId, text, truncated }: { sid: string; entryId: str
   );
 }
 
-const ToolRow = memo(function ToolRow({ sid, name, args, result, live, ts }: { sid: string; name: string; args: string; result?: ToolResult; live?: LiveTool; ts?: string }) {
+// Show the changed lines with a little context. Long edits keep the head and tail.
+function DiffLines({ oldText, newText, added, removed }: { oldText: string; newText: string; added: number; removed: number }) {
+  const lines = (t: string) => { const v = t.replace(/\r\n?/g, "\n").split("\n"); if (v.at(-1) === "") v.pop(); return v; };
+  const a = lines(oldText), b = lines(newText);
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  let tail = 0;
+  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  const rows: { sign: "+" | "-" | ""; text: string }[] = [];
+  const context = 2;
+  for (let i = Math.max(0, head - context); i < head; i++) rows.push({ sign: "", text: a[i] });
+  const droppedOld = a.length - tail - head;
+  const droppedNew = b.length - tail - head;
+  for (let i = head; i < head + Math.min(droppedOld, 30); i++) rows.push({ sign: "-", text: a[i] });
+  if (droppedOld > 30) rows.push({ sign: "", text: `…… 还有 ${droppedOld - 30} 行删除` });
+  for (let i = head; i < head + Math.min(droppedNew, 30); i++) rows.push({ sign: "+", text: b[i] });
+  if (droppedNew > 30) rows.push({ sign: "", text: `…… 还有 ${droppedNew - 30} 行新增` });
+  for (let i = a.length - tail; i < Math.min(a.length, a.length - tail + context); i++) rows.push({ sign: "", text: a[i] });
+  return (
+    <div className="diff">
+      <div className="diff-stat">{added > 0 && <span className="diff-add">+{added}</span>}{removed > 0 && <span className="diff-del">−{removed}</span>}</div>
+      <pre className="diff-lines">{rows.map((r, i) =>
+        <span key={i} className={r.sign === "+" ? "add" : r.sign === "-" ? "del" : "ctx"}>{r.sign || " "} {r.text || " "}</span>)}</pre>
+    </div>
+  );
+}
+
+const ToolBody = memo(function ToolBody({ sid, name, args, result, live, truncated }: {
+  sid: string; name: string; args: string; result?: ToolResult; live?: LiveTool; truncated?: boolean;
+}) {
+  const { icon } = toolKind(name);
+  const change = useMemo(() => icon === "pencil" ? changedFiles(args, name)[0] : undefined, [icon, name, args]);
+  const parsed = useMemo(() => (icon === "pencil" || icon === "command") ? parseArgs(args) : null, [icon, args]);
+  const oldText = parsed && (typeof parsed.oldText === "string" ? parsed.oldText : typeof parsed.Target === "string" ? parsed.Target : undefined);
+  const newText = parsed && (typeof parsed.newText === "string" ? parsed.newText : typeof parsed.Replacement === "string" ? parsed.Replacement : typeof parsed.content === "string" ? parsed.content : typeof parsed.Content === "string" ? parsed.Content : undefined);
+  const diff = change && oldText !== undefined && newText !== undefined;
+  const command = icon === "command" && parsed && (typeof parsed.command === "string" ? parsed.command : typeof parsed.CommandLine === "string" ? parsed.CommandLine : undefined) as string | undefined;
+  return (
+    <div className="tool-body">
+      {diff && <DiffLines oldText={oldText!} newText={newText!} added={change!.added} removed={change!.removed} />}
+      {!diff && command && command !== toolSummary(name, args).text && <pre className="tool-cmd">{command}</pre>}
+      {!diff && !command && args && args !== "{}" && <pre className="args">{prettyArgs(args)}</pre>}
+      {truncated && <span className="tool-tag">参数过长，已截断</span>}
+      {result ? (
+        <FullText sid={sid} entryId={result.id} text={result.text || (result.images ? `[${result.images} 张图片]` : "(无输出)")} truncated={result.truncated} />
+      ) : live ? (
+        <pre className="out">{live.output || "运行中…"}</pre>
+      ) : null}
+    </div>
+  );
+});
+
+const ToolRow = memo(function ToolRow({ sid, name, args, result, live, ts, truncated }: { sid: string; name: string; args: string; result?: ToolResult; live?: LiveTool; ts?: string; truncated?: boolean }) {
   const [open, setOpen] = useState(false);
   const state = result ? (result.isError ? "error" : result.pending ? "pending" : "ok") : live ? "running" : "pending";
   const { icon, label } = toolKind(name);
   const summary = useMemo(() => toolSummary(name, args), [name, args]);
+  const change = useMemo(() => icon === "pencil" && state === "ok" ? changedFiles(args, name)[0] : undefined, [icon, state, name, args]);
   const estimate = result && ts && !isAgySession(sid) ? duration(Date.parse(result.ts) - Date.parse(ts)) : "";
   const time = result?.durationMs != null ? duration(result.durationMs) : estimate && (estimate.startsWith("<") ? estimate : `约 ${estimate}`);
   const status = state === "running" ? "运行中" : state === "error" ? "失败" : state === "ok" ? "完成" : result?.pending ? "已启动" : "待返回";
   return (
     <div className={`tool tool-${state}`}>
       <button className="tool-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <Icon name={icon} className={`tool-icon is-${icon}`} size={16} />
+        <Icon name={icon} className={`tool-icon is-${icon}`} size={15} />
         <span className="tool-name">{label}</span>
         <span className={summary.code ? "tool-sum tool-code" : "tool-sum"}>
-          {summary.text}{summary.range && <span className="tool-range">{summary.range}</span>}
+          {summary.text || <span className="dim">参数过长</span>}{summary.range && <span className="tool-range">{summary.range}</span>}
         </span>
+        {change && (change.added > 0 || change.removed > 0) && <span className="tool-diff" aria-label={`新增 ${change.added} 行，删除 ${change.removed} 行`}>
+          {change.added > 0 && <span className="diff-add">+{change.added}</span>}{change.removed > 0 && <span className="diff-del">−{change.removed}</span>}
+        </span>}
         {time && state !== "pending" && <span className="tool-time">{time}</span>}
-        <span className="tool-state" role="img" aria-label={status}>{state === "running" ? <span className="spin" /> : state === "error" ? <Icon name="close" size={15} /> : state === "ok" ? <Icon name="check" size={15} /> : status}</span>
+        {state !== "ok" && <span className="tool-state" role="img" aria-label={status}>{state === "running" ? <span className="spin" /> : state === "error" ? <Icon name="close" size={14} /> : <span className="tool-dot" />}</span>}
+        <Chevron open={open} />
       </button>
-      {open && (
-        <div className="tool-body">
-          <div className="tool-id">{name}</div>
-          {args && args !== "{}" && <pre className="args">{prettyArgs(args)}</pre>}
-          {result ? (
-            <FullText sid={sid} entryId={result.id} text={result.text || (result.images ? `[${result.images} 张图片]` : "(无输出)")} truncated={result.truncated} />
-          ) : live ? (
-            <pre className="out">{live.output || "运行中…"}</pre>
-          ) : null}
-        </div>
-      )}
+      {open && <ToolBody sid={sid} name={name} args={args} result={result} live={live} truncated={truncated} />}
       {!open && state === "running" && live?.output && <pre className="out tail">{live.output.split("\n").slice(-4).join("\n")}</pre>}
     </div>
   );
 });
+
+type StepProps = { sid: string; results: Map<string, ToolResult>; tools: Map<string, LiveTool> };
+
+function CallCluster({ group, ...props }: StepProps & { group: CallGroup }) {
+  const [open, setOpen] = useState(false);
+  const names = group.names.length > 0 ? group.names.join(" · ") : "";
+  return (
+    <div className={`call-cluster${group.failed ? " has-error" : ""}${group.running ? " is-live" : ""}`}>
+      <button className="cluster-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Icon name={group.icon} className={`tool-icon is-${group.icon}`} size={15} />
+        <span className="tool-name">{group.verb}</span>
+        <span className="cluster-sum"><b>{group.count}</b> 次{names && <span className="cluster-names">{names}</span>}</span>
+        {group.failed > 0 && <span className="error">{group.failed} 次失败</span>}
+        {group.running ? <span className="spin" aria-label="运行中" /> : group.durationMs > 0 && <span className="tool-time">{duration(group.durationMs)}</span>}
+        <Chevron open={open} />
+      </button>
+      {open && <div className="cluster-body">{group.steps.map((e) => <EntryView key={e.id} e={e} {...props} />)}</div>}
+    </div>
+  );
+}
+
+function ToolSegment({ run, complete, ...props }: StepProps & { run: ToolRun; complete: boolean }) {
+  const [open, setOpen] = useState(false);
+  const { icon } = toolKind(run.names[0]);
+  const preview = collapsedSteps(run, complete, props.results, props.tools);
+  // A finished turn is already folded by its process card; only a live long run needs a head.
+  const head = preview !== null && !complete;
+  const kinds = useMemo(() => new Set(run.names.map((n) => toolKind(n).group)).size, [run.names]);
+  return (
+    <div className="msg tool-run">
+      {head && <button className="run-head" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Icon name={icon} className={`tool-icon is-${icon}`} size={15} />
+        <strong>{run.names.length} 次调用</strong>
+        {kinds > 1 && <ToolCounts names={run.names} />}
+        {run.failed > 0 && <span className="error">{run.failed} 次失败</span>}
+        <Chevron open={open} />
+      </button>}
+      <div className={head ? "cluster-body" : undefined}>
+        {(head ? (open ? run.steps : preview ?? []) : clusterCalls(run.steps, props.results, props.tools)).map((item) => item.kind === "cluster"
+          ? <CallCluster key={item.id} group={item} {...props} />
+          : <EntryView key={item.id} e={item} {...props} />)}
+      </div>
+    </div>
+  );
+}
 
 function ToolCounts({ names }: { names: string[] }) {
   const counts = new Map<string, number>();
@@ -302,30 +394,9 @@ function ToolCounts({ names }: { names: string[] }) {
     const { group } = toolKind(name);
     counts.set(group, (counts.get(group) ?? 0) + 1);
   }
-  return <span className="tool-counts">{Array.from(counts, ([label, n]) => `${label} ${n}`).join(" · ")}</span>;
+  return <span className="tool-counts">{[...counts].map(([g, n]) => `${digestLabel(g)[0]} ${n}`).join(" · ")}</span>;
 }
 
-type StepProps = { sid: string; results: Map<string, ToolResult>; tools: Map<string, LiveTool> };
-
-function ToolSegment({ run, complete, ...props }: StepProps & { run: ToolRun; complete: boolean }) {
-  const [open, setOpen] = useState(false);
-  const { icon } = toolKind(run.names[0]);
-  const preview = collapsedSteps(run, complete, props.results, props.tools);
-  return (
-    <div className="msg tool-run">
-      {preview && <button className="run-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <Icon name={icon} className={`tool-icon is-${icon}`} size={16} />
-        <strong>{run.names.length} 次调用</strong>
-        <ToolCounts names={run.names} />
-        {run.failed > 0 && <span className="error">{run.failed} 次失败</span>}
-        <Chevron open={open} />
-      </button>}
-      {(open || !preview ? run.steps : preview).map((e) => <EntryView key={e.id} e={e} {...props} />)}
-    </div>
-  );
-}
-
-// Measure the rendered Markdown, since two lines of CJK can be much shorter than two lines of code.
 function ProgressNote({ sid, block }: { sid: string; block: TextBlock }) {
   const body = useRef<HTMLDivElement>(null);
   const [long, setLong] = useState(false);
@@ -344,21 +415,40 @@ function ProgressNote({ sid, block }: { sid: string; block: TextBlock }) {
   </div>;
 }
 
+function FileChanges({ changes }: { changes: ReturnType<typeof summarize>["changes"] }) {
+  const shown = changes.slice(0, 4);
+  return <span className="change-list">
+    {shown.map((c) => <span className="change" key={c.path} title={c.path}>
+      <span className="change-name">{c.name}</span>
+      {c.added > 0 && <span className="diff-add">+{c.added}</span>}
+      {c.removed > 0 && <span className="diff-del">−{c.removed}</span>}
+    </span>)}
+    {changes.length > shown.length && <span className="dim">+{changes.length - shown.length}</span>}
+  </span>;
+}
+
 const TurnProcess = memo(function TurnProcess({ row, select, ...props }: StepProps & { row: ProcessRow; select: (e: Entry, anchor: HTMLElement) => void }) {
   const [open, setOpen] = useState(false);
   const show = !row.complete || open;
   const steps = useMemo(() => show ? groupSteps(row.steps, props.results, row.complete) : [], [row, props.results, show]);
   const originals = useMemo(() => !row.complete && new Set(row.steps), [row]);
+  const digest = useMemo(() => summarize(row.steps, props.results), [row.steps, props.results]);
   const summary = <>
-    <Icon name="activity" size={17} />
+    <span className="process-icon"><Icon name="activity" size={16} /></span>
     <span className="process-summary">
-      <span><strong>执行过程</strong> · {row.names.length} 次工具调用{row.duration && ` · ${row.duration}`}</span>
-      <ToolCounts names={row.names} />
+      <span className="process-title">{row.complete ? "执行过程" : "正在工作"}<span className="process-meta"> · {row.names.length} 次调用{row.duration && ` · ${row.duration}`}</span></span>
+      {digest.parts.length > 0 && <span className="process-digest">
+        {digest.parts.slice(0, 4).map((p) => {
+          const [verb, unit] = digestLabel(p.group);
+          return <span className="digest-item" key={p.group}>{verb} <b>{p.count}</b> {unit}</span>;
+        })}
+        {digest.changes.length > 0 && <FileChanges changes={digest.changes} />}
+      </span>}
     </span>
     {row.failed > 0 && <span className="error">{row.failed} 次失败</span>}
-    {row.plan && <span className="plan"><progress value={row.plan.done} max={row.plan.total} aria-label="计划进度" />计划 {row.plan.done}/{row.plan.total}</span>}
+    {row.plan && <span className="plan"><progress value={row.plan.done} max={row.plan.total} aria-label="计划进度" />{row.plan.done}/{row.plan.total}</span>}
   </>;
-  return <div className="msg process">
+  return <div className={`msg process${row.complete ? " done" : " live"}`}>
     {row.complete ? <button className="process-head" aria-expanded={open} onClick={() => setOpen(!open)}>{summary}<Chevron open={open} /></button>
       : <div className="trail-head">{summary}</div>}
     {row.plan?.items && <details className="step-list" open={row.plan.items.length <= 6}>
@@ -381,11 +471,12 @@ function Thinking({ text, streaming }: { text: string; streaming?: boolean }) {
   const [open, setOpen] = useState(false);
   if (!text.trim()) return null;
   const heading = /^\s*(?:\*\*(.+?)\*\*|#{1,4} ([^\n]+))/.exec(text.slice(0, 160));
+  const preview = heading?.[1] ?? heading?.[2] ?? text.replace(/\s+/g, " ").trim().slice(0, 60);
   return (
-    <div className="thinking">
+    <div className={`thinking${open ? " open" : ""}`}>
       <button className="link" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <Icon name="sparkle" size={15} />{streaming ? "思考中" : "思考"}
-        <span className="tool-sum">{!open && (heading?.[1] ?? heading?.[2])}</span><Chevron open={open} />
+        <Icon name="sparkle" size={15} /><span className="thinking-label">{streaming ? "思考中" : "思考"}</span>
+        {!open && <span className="tool-sum">{preview}</span>}<Chevron open={open} />
       </button>
       {open && <div className="thinking-body"><Markdown text={text} streaming={streaming} /></div>}
     </div>
@@ -409,7 +500,7 @@ function AssistantBlocks({ sid, blocks, results, tools, streaming, ts }: StepPro
               {result && <FullText sid={sid} entryId={result.id} text={result.text} truncated={result.truncated} />}
             </QuestionRecord>;
           }
-          return <ToolRow key={b.id || i} sid={sid} name={b.name || live?.name || "工具"} args={b.args ?? live?.args ?? ""} ts={ts} result={result} live={live} />;
+          return <ToolRow key={b.id || i} sid={sid} name={b.name || live?.name || "工具"} args={b.args ?? live?.args ?? ""} ts={ts} result={result} live={live} truncated={b.argsTruncated} />;
         }
         return null;
       })}
