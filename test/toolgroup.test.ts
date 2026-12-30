@@ -196,26 +196,26 @@ test("use the prompt-to-report span and only confirmed structured plans", () => 
   assert.equal(duration(320), "<1 秒");
 });
 
-test("line changes count whole lines after common head and tail, and report approximation", () => {
-  assert.deepEqual(lineChanges("a\nb\nc", "a\nB\nc"), { added: 1, removed: 1, exact: true });
-  assert.deepEqual(lineChanges("", "x\ny"), { added: 2, removed: 0, exact: true });
-  assert.deepEqual(lineChanges("only", ""), { added: 0, removed: 1, exact: true });
-  assert.deepEqual(lineChanges("same", "same"), { added: 0, removed: 0, exact: true });
-  // A long, unrelated block is reported without the quadratic table.
-  const big = Array.from({ length: 600 }, (_, i) => `old ${i}`).join("\n");
-  const next = Array.from({ length: 600 }, (_, i) => `new ${i}`).join("\n");
-  assert.deepEqual(lineChanges(big, next), { added: 600, removed: 600, exact: false });
+test("line changes count the whole lines between a shared head and tail", () => {
+  assert.deepEqual(lineChanges("a\nb\nc", "a\nB\nc"), { added: 1, removed: 1 });
+  assert.deepEqual(lineChanges("", "x\ny"), { added: 2, removed: 0 });
+  assert.deepEqual(lineChanges("only", ""), { added: 0, removed: 1 });
+  assert.deepEqual(lineChanges("same", "same"), { added: 0, removed: 0 });
+  assert.deepEqual(lineChanges("a\nb\nc\n", "a\nb\nc\nd\n"), { added: 1, removed: 0 });
+  const big = Array.from({ length: 20000 }, (_, i) => `old ${i}`).join("\n");
+  const next = Array.from({ length: 20000 }, (_, i) => `new ${i}`).join("\n");
+  assert.deepEqual(lineChanges(big, next), { added: 20000, removed: 20000 });
 });
 
 test("changed files read pi, AGY and patch arguments without showing content", () => {
   assert.deepEqual(changedFiles(JSON.stringify({ path: "/a/b.ts", oldText: "x\ny", newText: "x" }), "edit"),
-    [{ path: "/a/b.ts", name: "b.ts", added: 0, removed: 1, exact: true }]);
+    [{ path: "/a/b.ts", name: "b.ts", added: 0, removed: 1 }]);
   assert.deepEqual(changedFiles(JSON.stringify({ Path: "/p/r.md", Target: "a\nb", Replacement: "a\nb\nc" }), "edit_file"),
-    [{ path: "/p/r.md", name: "r.md", added: 1, removed: 0, exact: true }]);
+    [{ path: "/p/r.md", name: "r.md", added: 1, removed: 0 }]);
   assert.deepEqual(changedFiles(JSON.stringify({ Path: "/p/n.md", Content: "1\n2" }), "write_file"),
-    [{ path: "/p/n.md", name: "n.md", added: 2, removed: 0, exact: true }]);
+    [{ path: "/p/n.md", name: "n.md", added: 2, removed: 0 }]);
   assert.deepEqual(changedFiles(JSON.stringify({ path: "/p/e.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c\nd", newText: "c" }] }), "edit"),
-    [{ path: "/p/e.ts", name: "e.ts", added: 1, removed: 2, exact: true }]);
+    [{ path: "/p/e.ts", name: "e.ts", added: 1, removed: 2 }]);
   const patch = JSON.stringify({ input: "*** Begin Patch\n*** Update File: /p/a.ts\n-x\n+y\n*** Add File: /p/b.ts\n+z\n*** End Patch" });
   assert.deepEqual(changedFiles(patch, "apply_patch").map((c) => [c.name, c.added, c.removed]), [["a.ts", 1, 1], ["b.ts", 1, 0]]);
   assert.deepEqual(changedFiles('{"path":"/p/x.ts","oldTex', "edit"), []);

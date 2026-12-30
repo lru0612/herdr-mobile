@@ -202,7 +202,7 @@ export function groupTurns(entries: Entry[], active: boolean) {
   return { rows, results };
 }
 
-export type Change = { path: string; name: string; added: number; removed: number; exact: boolean };
+export type Change = { path: string; name: string; added: number; removed: number };
 export type Digest = { parts: { group: string; lines: string[]; count: number }[]; changes: Change[] };
 
 const callPath = (a: any): string => [a?.path, a?.Path, a?.file_path, a?.TargetFile, a?.AbsolutePath].find((x): x is string => typeof x === "string" && !!x) ?? "";
@@ -213,26 +213,14 @@ function textLines(s: string): string[] {
   return lines;
 }
 
-// Whole-line counts after dropping the unchanged head and tail. Large replacements are approximated.
-export function lineChanges(oldText: string, newText: string): { added: number; removed: number; exact: boolean } {
+// Whole-line counts for the changed middle in place; shared head and tail stay context.
+export function lineChanges(oldText: string, newText: string): { added: number; removed: number } {
   const a = oldText ? textLines(oldText) : [], b = newText ? textLines(newText) : [];
   let head = 0;
   while (head < a.length && head < b.length && a[head] === b[head]) head++;
   let tail = 0;
   while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
-  const removed = a.length - head - tail, added = b.length - head - tail;
-  if (removed * added > 250000) return { added, removed, exact: false };
-  const dp = new Uint32Array(added + 1);
-  for (let i = 1; i <= removed; i++) {
-    let diag = 0;
-    for (let j = 1; j <= added; j++) {
-      const up = dp[j];
-      dp[j] = a[head + i - 1] === b[head + j - 1] ? diag + 1 : Math.max(dp[j], dp[j - 1]);
-      diag = up;
-    }
-  }
-  const common = dp[added];
-  return { added: added - common, removed: removed - common, exact: true };
+  return { added: b.length - head - tail, removed: a.length - head - tail };
 }
 
 function patchChanges(patch: string): { added: number; removed: number } {
@@ -248,7 +236,7 @@ export function changedFiles(args: string, name: string): Change[] {
   const a = parseArgs(args);
   if (!a || typeof a !== "object" || a.__truncated) return [];
   const path = callPath(a);
-  const rows: { path: string; added: number; removed: number; exact?: boolean }[] = [];
+  const rows: { path: string; added: number; removed: number }[] = [];
   if (typeof a.patch === "string" || name.toLowerCase() === "apply_patch" && typeof a.input === "string") {
     const patch = String(a.patch ?? a.input);
     const chunks = patch.split(/^(?=\*\*\* (?:Add|Update|Delete) File: )/m);
@@ -268,16 +256,15 @@ export function changedFiles(args: string, name: string): Change[] {
       if (e && typeof e.TargetContent === "string" && typeof e.ReplacementContent === "string") rows.push({ path, ...lineChanges(e.TargetContent, e.ReplacementContent) });
     }
   } else if (name.toLowerCase() === "write" && typeof a.content === "string" && path) {
-    rows.push({ path, added: textLines(a.content).length, removed: 0, exact: true });
+    rows.push({ path, added: textLines(a.content).length, removed: 0 });
   } else if (name.toLowerCase() === "write_file" && typeof a.Content === "string" && path) {
-    rows.push({ path, added: textLines(a.Content).length, removed: 0, exact: true });
+    rows.push({ path, added: textLines(a.Content).length, removed: 0 });
   }
   const merged = new Map<string, Change>();
   for (const r of rows) {
-    const c = merged.get(r.path) ?? { path: r.path, name: r.path.split(/[\\/]/).at(-1) || r.path, added: 0, removed: 0, exact: r.exact !== false };
+    const c = merged.get(r.path) ?? { path: r.path, name: r.path.split(/[\\/]/).at(-1) || r.path, added: 0, removed: 0 };
     c.added += r.added;
     c.removed += r.removed;
-    c.exact = c.exact && r.exact !== false;
     merged.set(r.path, c);
   }
   return [...merged.values()];
@@ -297,7 +284,7 @@ export function summarize(steps: Entry[], results: Map<string, Result>): Digest 
     parts.set(group, p);
     if (change) {
       const c = changes.get(change.path) ?? { ...change, added: 0, removed: 0 };
-      c.added += change.added; c.removed += change.removed; c.exact = c.exact && change.exact;
+      c.added += change.added; c.removed += change.removed;
       changes.set(change.path, c);
     }
   };
