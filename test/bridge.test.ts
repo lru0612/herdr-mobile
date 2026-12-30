@@ -161,6 +161,50 @@ test("bridge lists the session's models and switches to one, with image support 
   pi.fire("session_shutdown", {}, ctx);
 });
 
+test("slash commands bind to this pi, wait for compaction and never expand unknown input", async t => {
+  const server = new BridgeServer(sock);
+  await server.start();
+  const pi = { ...fakePi(), getCommands: () => [
+    { name: "herdr-mobile-session", source: "extension" },
+    { name: "review", source: "extension", description: "Review", sourceInfo: { path: "private" } },
+    { name: "skill:demo", source: "skill" },
+  ] };
+  let pending: any;
+  let draft = "";
+  const ctx = fakeCtx({ compact: (opts: any) => { pending = opts; }, hasPendingMessages: () => false,
+    ui: { getEditorText: () => draft }, getContextUsage: () => ({ tokens: 5, contextWindow: 42 }) });
+  bridge(pi);
+  pi.fire("session_start", {}, ctx);
+  t.after(() => { pi.fire("session_shutdown", {}, ctx); server.stop(); });
+  const conn = await until(() => server.bySession("s1"));
+  assert.equal(conn.hello!.slashCommands, true);
+  const slash = (name: string, args = "", sessionId = "s1") => server.command(conn, "slash", { name, args, sessionId });
+  assert.deepEqual((await server.command(conn, "commands", { sessionId: "s1" })).result, [
+    { name: "review", description: "Review", source: "extension" }, { name: "skill:demo", description: "", source: "skill" },
+  ]);
+  await assert.rejects(slash("compact", "", "s2"), /会话已变化/);
+  draft = "typing";
+  await assert.rejects(slash("compact"), /草稿/);
+  draft = "";
+  await assert.rejects(server.command(conn, "send", { text: "/compact now" }), /不能将/);
+  for (const name of ["unknown", "herdr-mobile-session", "reload"]) await assert.rejects(slash(name), /没有这个命令/);
+  const done = slash("compact", "keep plans");
+  await until(() => pending);
+  assert.equal(pending.customInstructions, "keep plans");
+  await assert.rejects(slash("compact"), /空闲/);
+  pending.onComplete();
+  assert.equal((await done).notice, "上下文已压缩");
+  pending = null;
+  const fail = slash("compact");
+  await until(() => pending);
+  pending.onError(new Error("cancelled"));
+  await assert.rejects(fail, /压缩失败：cancelled/);
+  assert.match((await slash("session")).notice, /5 \/ 42/);
+  assert.deepEqual(pi.sent, []);
+  await slash("review", "one");
+  assert.deepEqual(pi.sent, [{ text: "/review one", opts: { expandPromptTemplates: true } }]);
+});
+
 test("bridge rereads models.json before listing models", async (t) => {
   const server = new BridgeServer(sock);
   await server.start();

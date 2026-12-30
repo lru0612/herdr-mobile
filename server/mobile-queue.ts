@@ -87,6 +87,7 @@ export class MobileQueue {
     if (!item || (item.state !== "queued" && item.state !== "paused")) {
       throw new HttpError(409, "NOT_QUEUED", "消息已提交或已移除，请查看会话");
     }
+    if (/^\/compact(?:\s|$)/.test(item.text.trim())) throw new HttpError(409, "COMMAND_ONLY", "不能从队列压缩，请移除后在 pi 空闲时单独发送 /compact");
     if (item.text.trim() === "/reload") throw new HttpError(409, "RELOAD_ONLY", "不能从队列重载，请移除后在 pi 空闲时单独发送 /reload");
     const conn = this.bridges.bySession(sid);
     if (!conn || (item.state === "queued" && item.owner !== conn.id)) {

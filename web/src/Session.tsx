@@ -1,13 +1,14 @@
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, events } from "./api";
 import { appendNew, forgetTail, mergeTail, olderBatch, PAGE_SIZE, recentTail, rememberTail, visibleEntries } from "./transcript";
-import { changedFiles, clusterCalls, collapsedSteps, digestLabel, duration, groupSteps, groupTurns, parseArgs, summarize, toolKind, toolSummary, type CallGroup, type ProcessRow, type ToolRun } from "./toolgroup";
+import { activityLabel, changedFiles, clusterCalls, collapsedSteps, duration, groupSteps, groupTurns, lineChanges, parseArgs, summarize, toolKind, toolSummary, type ProcessRow, type ToolRun } from "./toolgroup";
 import { MAX_PHOTOS, Picture, preparePhoto, type Photo } from "./Photos";
 import { isAgySession } from "./navigation";
 import { loadTree, toast, trackLaunch, useStore } from "./store";
 import { MessageMenu, type MenuAction } from "./MessageMenu";
 import { TurnRail, useCurrentTurn, type Turn } from "./TurnRail";
 import { STATUS_TEXT, StatusDot, clock, go, sessionHref, terminalHref } from "./ui";
+import { useCommandMenu } from "./CommandMenu";
 import { ModelPicker } from "./ModelPicker";
 import { QuestionPanel, QuestionRecord } from "./AgyQuestions";
 import { QueuedMessages } from "./QueuedMessages";
@@ -292,17 +293,24 @@ const ToolBody = memo(function ToolBody({ sid, name, args, result, live, truncat
   sid: string; name: string; args: string; result?: ToolResult; live?: LiveTool; truncated?: boolean;
 }) {
   const { icon } = toolKind(name);
-  const change = useMemo(() => icon === "pencil" ? changedFiles(args, name)[0] : undefined, [icon, name, args]);
-  const parsed = useMemo(() => (icon === "pencil" || icon === "command") ? parseArgs(args) : null, [icon, args]);
-  const oldText = parsed && (typeof parsed.oldText === "string" ? parsed.oldText : typeof parsed.Target === "string" ? parsed.Target : undefined);
-  const newText = parsed && (typeof parsed.newText === "string" ? parsed.newText : typeof parsed.Replacement === "string" ? parsed.Replacement : typeof parsed.content === "string" ? parsed.content : typeof parsed.Content === "string" ? parsed.Content : undefined);
-  const diff = change && oldText !== undefined && newText !== undefined;
-  const command = icon === "command" && parsed && (typeof parsed.command === "string" ? parsed.command : typeof parsed.CommandLine === "string" ? parsed.CommandLine : undefined) as string | undefined;
+  const parsed = useMemo(() => parseArgs(args), [args]);
+  const changes = icon === "pencil" && !truncated && parsed ? (Array.isArray(parsed.edits) ? parsed.edits : [parsed]) : [];
+  const diffs = changes.flatMap((part: any) => {
+    const before = part?.oldText ?? part?.Target;
+    const after = part?.newText ?? part?.Replacement;
+    return typeof before === "string" && typeof after === "string" ? [{ before, after }] : [];
+  });
+  const command = icon === "command" && (parsed?.command ?? parsed?.CommandLine);
+  const file = parsed?.path ?? parsed?.Path ?? parsed?.file_path;
+  const written = icon === "pencil" && (parsed?.content ?? parsed?.Content);
   return (
     <div className="tool-body">
-      {diff && <DiffLines oldText={oldText!} newText={newText!} added={change!.added} removed={change!.removed} />}
-      {!diff && command && command !== toolSummary(name, args).text && <pre className="tool-cmd">{command}</pre>}
-      {!diff && !command && args && args !== "{}" && <pre className="args">{prettyArgs(args)}</pre>}
+      {typeof file === "string" && <div className="tool-path">{file}</div>}
+      {diffs.length > 0 ? diffs.map(({ before, after }: { before: string; after: string }, i: number) =>
+        <DiffLines key={i} oldText={before} newText={after} {...lineChanges(before, after)} />)
+        : typeof command === "string" ? <pre className="tool-cmd">{command}</pre>
+        : typeof written === "string" ? <pre className="tool-cmd">{written}</pre>
+        : args && args !== "{}" && !(icon === "document" && typeof file === "string") && <pre className="args">{prettyArgs(args)}</pre>}
       {truncated && <span className="tool-tag">参数过长，已截断</span>}
       {result ? (
         <FullText sid={sid} entryId={result.id} text={result.text || (result.images ? `[${result.images} 张图片]` : "(无输出)")} truncated={result.truncated} />
@@ -338,63 +346,38 @@ const ToolRow = memo(function ToolRow({ sid, name, args, result, live, ts, trunc
         <Chevron open={open} />
       </button>
       {open && <ToolBody sid={sid} name={name} args={args} result={result} live={live} truncated={truncated} />}
-      {!open && state === "running" && live?.output && <pre className="out tail">{live.output.split("\n").slice(-4).join("\n")}</pre>}
     </div>
   );
 });
 
 type StepProps = { sid: string; results: Map<string, ToolResult>; tools: Map<string, LiveTool> };
 
-function CallCluster({ group, ...props }: StepProps & { group: CallGroup }) {
-  const [open, setOpen] = useState(false);
-  const names = group.names.length > 0 ? group.names.join(" · ") : "";
-  return (
-    <div className={`call-cluster${group.failed ? " has-error" : ""}${group.running ? " is-live" : ""}`}>
-      <button className="cluster-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <Icon name={group.icon} className={`tool-icon is-${group.icon}`} size={15} />
-        <span className="tool-name">{group.verb}</span>
-        <span className="cluster-sum"><b>{group.count}</b> 次{names && <span className="cluster-names">{names}</span>}</span>
-        {group.failed > 0 && <span className="error">{group.failed} 次失败</span>}
-        {group.running ? <span className="spin" aria-label="运行中" /> : group.durationMs > 0 && <span className="tool-time">{duration(group.durationMs)}</span>}
-        <Chevron open={open} />
-      </button>
-      {open && <div className="cluster-body">{group.steps.map((e) => <EntryView key={e.id} e={e} {...props} />)}</div>}
+function ToolSegment({ run, complete, current, ...props }: StepProps & { run: ToolRun; complete: boolean; current: boolean }) {
+  const [choice, choose] = useState<boolean>();
+  const preview: Entry[] | null = collapsedSteps(run, complete, props.results, props.tools);
+  const grouped = run.names.length > 1;
+  const clusters = useMemo(() => clusterCalls(run.steps, props.results, props.tools), [run.steps, props.results, props.tools]);
+  const single = clusters.length === 1 && clusters[0].kind === "cluster" ? clusters[0] : null;
+  const running = !complete && (current || !!preview?.length || clusters.some(c => c.kind === "cluster" && c.running));
+  const open = !grouped || (choice ?? (running && !preview));
+  return <div className="msg tool-run">
+    {grouped && <button className="run-head" aria-expanded={open} onClick={() => choose(!open)}>
+      <Icon name={single?.icon ?? "activity"} className="tool-icon" size={15} />
+      <strong>{activityLabel(run.names)}</strong>
+      <span className="tool-counts">{run.names.length} 次调用</span>
+      {!open && single && single.icon === "document" && <span className="cluster-names">{single.names.join(" · ")}</span>}
+      {run.failed > 0 && <span className="error">{run.failed} 次失败</span>}
+      {running && <span className="spin" aria-label="运行中" />}
+      <Chevron open={open} />
+    </button>}
+    <div className={grouped ? "cluster-body" : undefined} onClickCapture={() => choose(true)}>
+      {run.steps.map(e => {
+        const visible = open || (choice === undefined && preview?.includes(e));
+        if (!visible && choice === undefined) return null;
+        return <div key={e.id} hidden={!visible}><EntryView e={e} {...props} /></div>;
+      })}
     </div>
-  );
-}
-
-function ToolSegment({ run, complete, ...props }: StepProps & { run: ToolRun; complete: boolean }) {
-  const [open, setOpen] = useState(false);
-  const { icon } = toolKind(run.names[0]);
-  const preview = collapsedSteps(run, complete, props.results, props.tools);
-  // A finished turn is already folded by its process card; only a live long run needs a head.
-  const head = preview !== null && !complete;
-  const kinds = useMemo(() => new Set(run.names.map((n) => toolKind(n).group)).size, [run.names]);
-  return (
-    <div className="msg tool-run">
-      {head && <button className="run-head" aria-expanded={open} onClick={() => setOpen(!open)}>
-        <Icon name={icon} className={`tool-icon is-${icon}`} size={15} />
-        <strong>{run.names.length} 次调用</strong>
-        {kinds > 1 && <ToolCounts names={run.names} />}
-        {run.failed > 0 && <span className="error">{run.failed} 次失败</span>}
-        <Chevron open={open} />
-      </button>}
-      <div className={head ? "cluster-body" : undefined}>
-        {(head ? (open ? run.steps : preview ?? []) : clusterCalls(run.steps, props.results, props.tools)).map((item) => item.kind === "cluster"
-          ? <CallCluster key={item.id} group={item} {...props} />
-          : <EntryView key={item.id} e={item} {...props} />)}
-      </div>
-    </div>
-  );
-}
-
-function ToolCounts({ names }: { names: string[] }) {
-  const counts = new Map<string, number>();
-  for (const name of names) {
-    const { group } = toolKind(name);
-    counts.set(group, (counts.get(group) ?? 0) + 1);
-  }
-  return <span className="tool-counts">{[...counts].map(([g, n]) => `${digestLabel(g)[0]} ${n}`).join(" · ")}</span>;
+  </div>;
 }
 
 function ProgressNote({ sid, block }: { sid: string; block: TextBlock }) {
@@ -428,38 +411,33 @@ function FileChanges({ changes }: { changes: ReturnType<typeof summarize>["chang
 }
 
 const TurnProcess = memo(function TurnProcess({ row, select, ...props }: StepProps & { row: ProcessRow; select: (e: Entry, anchor: HTMLElement) => void }) {
-  const [open, setOpen] = useState(false);
-  const show = !row.complete || open;
-  const steps = useMemo(() => show ? groupSteps(row.steps, props.results, row.complete) : [], [row, props.results, show]);
+  const [choice, choose] = useState<boolean>();
+  const show = choice ?? !row.complete;
+  const mounted = show || choice !== undefined;
+  const steps = useMemo(() => mounted ? groupSteps(row.steps, props.results, row.complete) : [], [row, props.results, mounted]);
   const originals = useMemo(() => !row.complete && new Set(row.steps), [row]);
   const digest = useMemo(() => summarize(row.steps, props.results), [row.steps, props.results]);
-  const summary = <>
-    <span className="process-icon"><Icon name="activity" size={16} /></span>
-    <span className="process-summary">
-      <span className="process-title">{row.complete ? "执行过程" : "正在工作"}<span className="process-meta"> · {row.names.length} 次调用{row.duration && ` · ${row.duration}`}</span></span>
-      {digest.parts.length > 0 && <span className="process-digest">
-        {digest.parts.slice(0, 4).map((p) => {
-          const [verb, unit] = digestLabel(p.group);
-          return <span className="digest-item" key={p.group}>{verb} <b>{p.count}</b> {unit}</span>;
-        })}
-        {digest.changes.length > 0 && <FileChanges changes={digest.changes} />}
-      </span>}
-    </span>
-    {row.failed > 0 && <span className="error">{row.failed} 次失败</span>}
-    {row.plan && <span className="plan"><progress value={row.plan.done} max={row.plan.total} aria-label="计划进度" />{row.plan.done}/{row.plan.total}</span>}
-  </>;
-  return <div className={`msg process${row.complete ? " done" : " live"}`}>
-    {row.complete ? <button className="process-head" aria-expanded={open} onClick={() => setOpen(!open)}>{summary}<Chevron open={open} /></button>
-      : <div className="trail-head">{summary}</div>}
-    {row.plan?.items && <details className="step-list" open={row.plan.items.length <= 6}>
+  return <div className={`msg process${row.phase === "正在工作" ? " live" : " done"}`}>
+    <button className="process-head" aria-expanded={show} onClick={() => choose(!show)}>
+      {row.phase === "正在工作" ? <span className="spin" /> : <Icon name="sparkle" size={15} />}
+      <span className="process-title">{row.phase}</span>
+      {row.duration && <span className="process-meta">· {row.duration}</span>}
+      <span className="process-meta">· {row.names.length} 次调用</span>
+      {row.failed > 0 && <span className="error">{row.failed} 次失败</span>}
+      <Chevron open={show} />
+      {!show && <span className="process-digest">{digest.parts.slice(0, 3).map(p => `${p.group} ${p.count}`).join(" · ")}{digest.parts.length > 3 && " …"}</span>}
+    </button>
+    {digest.changes.length > 0 && <FileChanges changes={digest.changes} />}
+    {row.plan && !row.plan.items && <div className="dim small">计划进度：{row.plan.done}/{row.plan.total}</div>}
+    {row.plan?.items && <details className="step-list" open={show && row.plan.items.length <= 6}>
       <summary><Icon name="checklist" size={16} /><b>步骤</b> {row.plan.done}/{row.plan.total} 完成<Icon name="chevron" size={14} /></summary>
       <ol>{row.plan.items.map((item, i) => <li key={i}>
         {item.done ? <><Icon name="check" size={15} /><s>{item.text}</s></> : <><span className="dot dot-idle" />{item.text}</>}
       </li>)}</ol>
     </details>}
-    {show && <div className="process-steps">
-      {steps.map((e) => {
-        if (e.kind === "tools") return <ToolSegment key={e.id} run={e} complete={row.complete} {...props} />;
+    {mounted && <div className="process-steps" hidden={!show} onClickCapture={() => choose(true)}>
+      {steps.map((e, i) => {
+        if (e.kind === "tools") return <ToolSegment key={e.steps[0].id} run={e} complete={row.phase !== "正在工作"} current={i === steps.length - 1} {...props} />;
         if (row.complete && e.kind === "assistant" && e.blocks[0]?.type === "text") return <ProgressNote key={e.id} sid={props.sid} block={e.blocks[0]} />;
         return <EntryView key={e.id} e={e} {...props} select={originals && originals.has(e) ? select : undefined} />;
       })}
@@ -468,17 +446,18 @@ const TurnProcess = memo(function TurnProcess({ row, select, ...props }: StepPro
 });
 
 function Thinking({ text, streaming }: { text: string; streaming?: boolean }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState<boolean>();
+  const expanded = open ?? !!streaming;
   if (!text.trim()) return null;
   const heading = /^\s*(?:\*\*(.+?)\*\*|#{1,4} ([^\n]+))/.exec(text.slice(0, 160));
   const preview = heading?.[1] ?? heading?.[2] ?? text.replace(/\s+/g, " ").trim().slice(0, 60);
   return (
-    <div className={`thinking${open ? " open" : ""}`}>
-      <button className="link" aria-expanded={open} onClick={() => setOpen(!open)}>
+    <div className={`thinking${expanded ? " open" : ""}`}>
+      <button className="link" aria-expanded={expanded} onClick={() => setOpen(!expanded)}>
         <Icon name="sparkle" size={15} /><span className="thinking-label">{streaming ? "思考中" : "思考"}</span>
-        {!open && <span className="tool-sum">{preview}</span>}<Chevron open={open} />
+        {!expanded && <span className="tool-sum">{preview}</span>}<Chevron open={expanded} />
       </button>
-      {open && <div className="thinking-body"><Markdown text={text} streaming={streaming} /></div>}
+      {expanded && <div className="thinking-body"><Markdown text={text} streaming={streaming} /></div>}
     </div>
   );
 }
@@ -616,18 +595,19 @@ function uuid(): string {
 
 type ReloadState = "pending" | "done" | { error: string } | null;
 
-const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge, starting, onSent, onReload, onQueue, restored, desktop, modelButton }: {
-  desktop: boolean; modelButton?: React.ReactNode;
+const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge, starting, onSent, onReload, onQueue, restored, desktop, modelButton, chooseModel }: {
+  desktop: boolean; modelButton?: React.ReactNode; chooseModel: () => void;
   sid: string; running: boolean; imageInput?: boolean; agy: boolean; bridge: boolean; starting: boolean; onSent: () => void; onQueue: (items: QueueItem[]) => void;
   onReload: (state: ReloadState) => void;
   restored: { text: string; replace?: string } | null;
 }) {
   const canReload = useStore((s) => s.bySession.get(sid)?.canReload);
   const key = `hm.draft.${sid}`;
-  const input = useRef<HTMLTextAreaElement>(null);
   const [text, setText] = useState(() => {
     try { return localStorage.getItem(key) ?? ""; } catch { return ""; }
   });
+  const slash = useCommandMenu(sid, text, setText);
+  const { input } = slash;
   useEffect(() => {
     const node = input.current!;
     const save = () => {
@@ -650,7 +630,8 @@ const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge,
       save();
     };
   }, [key]);
-  const [agyReceipt, setAgyReceipt] = useState<{ id: string; title: string } | null>(null);
+  const [receipt, setReceipt] = useState<{ id: string; title: string } | null>(null);
+  const [compacting, setCompacting] = useState(false);
   const [mode, setMode] = useState<"steer" | "followUp">("followUp");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -697,6 +678,17 @@ const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge,
   async function send() {
     const body = text.trim();
     if (!canSend) return;
+    if (body === "/") return setErr("请选择一条命令");
+    if (body === "/model") {
+      if (photos.length) return setErr("请单独发送 /model，不能附图");
+      if (!modelButton || (agy && running)) return setErr("当前会话暂时不能切换模型");
+      setText("");
+      setErr(null);
+      try { localStorage.removeItem(key); } catch { /* Storage is optional. */ }
+      chooseModel();
+      return;
+    }
+    const compact = !agy && /^\/compact(?:\s|$)/.test(body);
     const reload = !agy && body === "/reload";
     if (reload && (running || photos.length)) return setErr("请在 pi 空闲时单独发送 /reload，不能附图、插话或排队");
     if (reload && !canReload) return setErr("当前连接不支持重载。请点右上角终端，确认 pi 空闲且没有草稿后手动执行一次 /reload");
@@ -707,17 +699,19 @@ const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge,
     }
     const clientMessageId = pending.current.id;
     onReload(reload ? "pending" : null);
+    setCompacting(compact);
     setBusy(true);
     setErr(null);
     try {
-      const result = await api<{ ok: boolean; delivered?: string; queue?: QueueItem[]; pending?: boolean; result?: { uncertain?: boolean; delivered?: string } }>(`/api/sessions/${encodeURIComponent(sid)}/send`, {
+      const result = await api<{ ok: boolean; delivered?: string; notice?: string; queue?: QueueItem[]; pending?: boolean; result?: { uncertain?: boolean; delivered?: string } }>(`/api/sessions/${encodeURIComponent(sid)}/send`, {
         body: { text: body, images: photos.length ? photos : undefined, clientMessageId, deliverAs: modes && running ? mode : undefined },
       });
       if (reload && (result.delivered ?? result.result?.delivered) !== "reloaded") throw new Error("未确认 pi 重载完成，请查看终端。");
       if (!result.ok || result.pending || result.result?.uncertain) throw new Error("发送结果尚未确认，请先查看会话记录。");
       if (result.queue) onQueue(result.queue);
       const delivered = result.delivered ?? result.result?.delivered;
-      if (agy && delivered) setAgyReceipt({ id: clientMessageId, title: delivered === "steer" ? "插话已送出" : "已发送给 AGY，未确认插话，可能仍在排队" });
+      if (delivered === "command") setReceipt({ id: clientMessageId, title: result.notice ?? "命令已提交" });
+      else if (agy && delivered) setReceipt({ id: clientMessageId, title: delivered === "steer" ? "插话已送出" : "已发送给 AGY，未确认插话，可能仍在排队" });
       pending.current = null;
       setPhotos([]);
       if (input.current?.value === text) {
@@ -731,6 +725,7 @@ const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge,
       if (reload) onReload({ error });
       else setErr(error);
     } finally {
+      setCompacting(false);
       setBusy(false);
     }
   }
@@ -746,7 +741,8 @@ const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge,
 
   return (
     <div className="composer">
-      {agyReceipt && <SentPill key={agyReceipt.id} title={agyReceipt.title} />}
+      {receipt && <SentPill key={receipt.id} title={receipt.title} />}
+      {compacting && <div className="processing" role="status">正在压缩上下文…</div>}
       {err && <div className="error-box small" role="alert">{err}</div>}
       {(showHint || photos.length > 0) && !imageInput && <div className="banner" role="status">
         {unavailable}
@@ -796,7 +792,8 @@ const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge,
           {modelButton}
           <span className="send-hint">⌘ / Ctrl ↵ 发送</span>
         </div>}
-        <textarea ref={input} value={text} rows={1} aria-label="消息" placeholder={photos.length ? agy ? "默认发送：请看图。" : "添加说明（可选）" : prompt} onChange={(e) => setText(e.target.value)}
+        {slash.menu}
+        <textarea {...slash.editor} value={text} rows={1} aria-label="消息" autoCapitalize="off" placeholder={photos.length ? agy ? "默认发送：请看图。" : "添加说明（可选）" : prompt}
           onPaste={(e) => {
             const files = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith("image/"));
             if (files.length) {
@@ -805,7 +802,8 @@ const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge,
             }
           }}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
+            slash.keydown(e);
+            if (!e.defaultPrevented && e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
               e.preventDefault();
               void send();
             }
@@ -892,6 +890,7 @@ export default function SessionView({ sid, desktop, sidebar, toggleSidebar }: {
   const [resuming, setResuming] = useState(false);
   const [actionErr, setActionErr] = useState<string | null>(null);
   const [choosingModel, setChoosingModel] = useState(false);
+  const openModel = useCallback(() => setChoosingModel(true), []);
   const [agyModel, setAgyModel] = useState<Model | null>(null);
   const [menu, setMenu] = useState<{ entry: Entry; leaf: string | null; anchor: HTMLElement } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -922,8 +921,8 @@ export default function SessionView({ sid, desktop, sidebar, toggleSidebar }: {
   const asking = agy && status === "blocked" && !d.loading && d.entries.slice().reverse().find((e) => e.kind !== "toolResult");
   const question = asking && asking.kind === "assistant" && asking.blocks.find((b) => b.type === "toolCall" && b.questions &&
     (!results.has(b.id) || results.get(b.id)?.pending));
-  const historyRows = useMemo(() => rows.map((r) => r.kind === "process"
-    ? <TurnProcess key={r.id} sid={sid} row={r} results={results} tools={r.complete ? EMPTY.tools : d.tools} select={select} />
+  const historyRows = useMemo(() => rows.map((r, i) => r.kind === "process"
+    ? <TurnProcess key={rows[i - 1]?.kind === "user" ? `turn:${rows[i - 1].id}` : r.id} sid={sid} row={r} results={results} tools={r.complete ? EMPTY.tools : d.tools} select={select} />
     : <EntryView key={r.id} sid={sid} e={r} results={results} tools={d.tools} select={select} />
   ), [sid, rows, results, d.tools, select]);
   const bottom = useCallback(() => {
@@ -1219,7 +1218,7 @@ export default function SessionView({ sid, desktop, sidebar, toggleSidebar }: {
       {agy && live && status === "blocked" ? (
         question && question.type === "toolCall" ? <QuestionPanel key={question.id} sid={sid} address={live.address} /> :
           <div className="banner">AGY 等待操作<a className="btn" href={terminalHref(live.address)}>打开终端</a></div>
-      ) : live || launch || reloading ? <Composer sid={sid} desktop={desktop} modelButton={modelButton} restored={restored} running={running} agy={agy} starting={!!launch || busy !== null} bridge={!agy && !!live?.bridge} imageInput={agy || (live?.bridge ? d.run?.model?.imageInput : undefined)} onSent={bottom} onReload={setReloadState} onQueue={acceptQueue} /> : !d.loading && tree && (
+      ) : live || launch || reloading ? <Composer sid={sid} desktop={desktop} modelButton={modelButton} chooseModel={openModel} restored={restored} running={running} agy={agy} starting={!!launch || busy !== null} bridge={!agy && !!live?.bridge} imageInput={agy || (live?.bridge ? d.run?.model?.imageInput : undefined)} onSent={bottom} onReload={setReloadState} onQueue={acceptQueue} /> : !d.loading && tree && (
         <div className="resume"><span>会话未运行</span><button className="btn primary" disabled={resuming} onClick={resume}>{resuming ? "启动中…" : "继续会话"}</button></div>
       )}
       {menu && (() => {

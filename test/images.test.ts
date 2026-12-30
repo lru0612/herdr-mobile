@@ -7,6 +7,7 @@ import http from "node:http";
 import { once } from "node:events";
 import { Api } from "../server/api.ts";
 import { Service } from "../server/service.ts";
+import { replyFile } from "../server/reply-files.ts";
 import { markdownImage, parsePhotos } from "../server/images.ts";
 import { sessionDirFor } from "../server/session-index.ts";
 
@@ -66,6 +67,7 @@ test("Markdown images use the original assistant block and a paired, project-sco
   svc.projects = [];
   assert.equal((await get(start)).status, 404);
   fs.writeFileSync(path.join(root, "outside.png"), png);
+  assert.equal((await replyFile(cwd, "![test](../outside.png)", 0))?.content, `data:image/png;base64,${png.toString("base64")}`);
   fs.symlinkSync(path.join(root, "outside.png"), path.join(cwd, "link.png"));
   fs.writeFileSync(path.join(cwd, "not.png"), "this is not a picture");
   for (const destination of ["../outside.png", "link.png", "not.png", "https://example.org/image.jpg", "docs/gone.png"]) {

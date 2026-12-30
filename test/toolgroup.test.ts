@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { changedFiles, clusterCalls, collapsedSteps, duration, groupSteps, groupTurns, lineChanges, summarize, toolKind, toolSummary } from "../web/src/toolgroup.ts";
+import { activityLabel, changedFiles, clusterCalls, collapsedSteps, duration, groupSteps, groupTurns, lineChanges, summarize, toolKind, toolSummary } from "../web/src/toolgroup.ts";
 import type { Block, Entry } from "../web/src/types.ts";
 
 const user = (id: string): Entry => ({ kind: "user", id, ts: "", text: "hi", images: 0 });
@@ -59,6 +59,7 @@ test("standalone calls and results, failed turns, and answers without tools rema
     const end = { ...report, stopReason, error: stopReason === "error" ? "timeout" : null };
     const rows = groupTurns([question, two, result("1"), result("2"), end], false).rows;
     assert.ok(rows[1].kind === "process" && !rows[1].complete);
+    assert.equal(rows[1].phase, stopReason === "error" ? "执行失败" : stopReason === "aborted" ? "已停止" : "未完成");
     assert.deepEqual(rows[1].steps, [two]);
     assert.deepEqual(rows[2], end);
   }
@@ -194,6 +195,13 @@ test("use the prompt-to-report span and only confirmed structured plans", () => 
   assert.ok(partial.kind === "process" && !partial.plan && !partial.duration);
   assert.equal(duration(-1), "");
   assert.equal(duration(320), "<1 秒");
+});
+
+test("activity labels prioritize frequent work, keep order and count tools only", () => {
+  assert.equal(activityLabel(["read", "read_file", "bash"]), "读取文件、执行命令");
+  assert.equal(activityLabel(["grep", "read", "edit", "bash", "bash"]), "搜索、读取文件、执行命令等");
+  const live = groupTurns([first, result("1")], true).rows[0];
+  assert.ok(live.kind === "process" && live.phase === "正在工作");
 });
 
 test("line changes count the whole lines between a shared head and tail", () => {

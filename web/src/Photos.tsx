@@ -53,18 +53,18 @@ export async function preparePhoto(file: File): Promise<Photo> {
   }
 }
 
-export const Picture = memo(function Picture({ src, number, alt }: { src: string; number?: number; alt?: string }) {
+export const Picture = memo(function Picture({ src, number, alt, fallback }: { src: string; number?: number; alt?: string; fallback?: (button: HTMLElement) => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [failed, setFailed] = useState(false);
   const [open, setOpen] = useState(false);
   const label = alt || (number ? `图片 ${number}` : "图片");
   return <>
-    <button className="picture" aria-label={failed ? `重新加载${label}` : `查看${label}`} onClick={() => {
-      if (failed) return setFailed(false);
+    <button className="picture" aria-label={failed && !fallback ? `重新加载${label}` : `查看${label}`} onClick={(e) => {
+      if (failed) return fallback ? fallback(e.currentTarget) : setFailed(false);
       setOpen(true);
       dialog.current!.showModal();
     }}>
-      {failed ? (number ? "图片不可用，重试" : `${label} · 图片不可用，点此重试`) : <img src={src} alt={label} loading="lazy" decoding="async" onError={() => setFailed(true)} />}
+      {failed ? (fallback ? `${label} · 点击预览` : "图片不可用，重试") : <img src={src} alt={label} loading="lazy" decoding="async" onError={() => setFailed(true)} />}
     </button>
     <dialog ref={dialog} className="photo-view" aria-label={label} onClick={() => dialog.current?.close()} onClose={() => setOpen(false)}>
       {open && <img src={src} alt={label} />}

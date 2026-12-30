@@ -30,7 +30,7 @@ export async function api<T = any>(path: string, init: { method?: string; body?:
     credentials: "same-origin",
     cache: "no-store",
   });
-  if (res.status === 413) throw new ApiError(413, "TOO_LARGE", "消息太大，请减少图片或缩短文字");
+  if (res.status === 413 && !res.headers.get("content-type")?.includes("application/json")) throw new ApiError(413, "TOO_LARGE", "消息太大，请减少图片或缩短文字");
   if (res.status >= 500 && !res.headers.get("content-type")?.includes("application/json")) {
     throw new ApiError(res.status, "GATEWAY", "服务暂时不可用，请稍后重试");
   }

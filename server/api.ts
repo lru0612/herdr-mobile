@@ -368,10 +368,11 @@ export class Api {
       const route = kind === "image" ? "markdown-images" : "files";
       r.get(`/api/sessions/:id/entries/:entryId/${route}/:block/:offset`, async ({ req, res, params }) => {
         this.device(req);
-        const asset = ID_RE.test(params.id) && ID_RE.test(params.entryId) && /^\d{1,5}$/.test(params.block) && /^\d{1,7}$/.test(params.offset) &&
-          await svc.replyAsset(params.id, params.entryId, Number(params.block), Number(params.offset), kind);
-        if (!asset && kind === "image") throw new HttpError(404, "IMAGE_NOT_FOUND", "图片不可用");
-        if (!asset) throw new HttpError(404, "PREVIEW_UNAVAILABLE", "无法预览：文件不存在、不在当前项目内、过大或格式不支持");
+        if (!ID_RE.test(params.id) || !ID_RE.test(params.entryId) || !/^\d{1,5}$/.test(params.block) || !/^\d{1,7}$/.test(params.offset)) {
+          throw new HttpError(400, "BAD_PREVIEW", "预览参数无效");
+        }
+        const asset = await svc.replyAsset(params.id, params.entryId, Number(params.block), Number(params.offset), kind);
+        if (!asset) throw new HttpError(404, "NO_REFERENCE", "该位置没有可预览的本地文件引用");
         if ("bytes" in asset) {
           res.writeHead(200, { ...baseHeaders, "Content-Type": asset.mimeType, "Content-Length": asset.bytes.length });
           res.end(asset.bytes);
@@ -408,6 +409,10 @@ export class Api {
       }
       sendJson(res, 200, await svc.agyQuestion(sid(params), previous ? { token: body.token, previous: true } :
         { token: body.token, selected: body.selected, text: body.text ?? "" }));
+    });
+    r.get("/api/sessions/:id/commands", async ({ req, res, params }) => {
+      this.device(req);
+      sendJson(res, 200, await svc.commands(sid(params)));
     });
     r.post("/api/sessions/:id/send", async ({ req, res, params }) => {
       this.device(req);

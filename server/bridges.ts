@@ -22,6 +22,7 @@ export interface BridgeHello {
   imageMessages: boolean;
   branchActions: boolean;
   canReload: boolean;
+  slashCommands: boolean;
   model: { provider: string; id: string; name?: string; imageInput?: boolean } | null;
   thinkingLevel: string | null;
   idle: boolean;
@@ -193,6 +194,7 @@ export function sanitizeHello(m: any): BridgeHello {
     imageMessages: m.imageMessages === true,
     branchActions: m.branchActions === true,
     canReload: m.canReload === true,
+    slashCommands: m.slashCommands === true,
     protocol: Number(m.protocol) || 0,
     pid: Number(m.pid) || 0,
     terminal: str(m.terminal, 200) ?? "",

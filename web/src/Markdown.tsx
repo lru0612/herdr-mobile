@@ -84,11 +84,12 @@ const ImageBase = createContext<string | undefined>(undefined);
 const COMPONENTS: Components = {
   img: function ReplyImage({ node, alt, src }) {
     const base = useContext(ImageBase);
+    const open = useContext(OpenFile);
     const offset = node?.position?.start.offset;
     if (typeof src === "string" && /^https?:\/\//i.test(src)) return <a href={src} target="_blank" rel="noreferrer">{alt || "打开外部图片"}</a>;
     if (!base || offset == null) return <span className="dim">{alt || "图片"}</span>;
     const url = `${base}/${offset}`;
-    return <Picture key={url} src={url} alt={alt} />;
+    return <Picture key={url} src={url} alt={alt} fallback={button => open(url.replace("/markdown-images/", "/files/"), button)} />;
   },
   button: function FileLink({ node, children }) {
     const open = useContext(OpenFile);

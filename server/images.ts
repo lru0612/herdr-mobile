@@ -17,52 +17,66 @@ export function photoBytes(image: unknown, limit = 8 * 1024 * 1024): Buffer | nu
   return null;
 }
 
-// The client supplies only a source offset. Resolve the actual inline link from the saved reply.
+// Only saved reply references may select a file. Automatic loads stay inside the project.
+export function replyPath(cwd: string, name: string, automatic = false) {
+  if (!path.isAbsolute(cwd) || !name || /[:\\\x00-\x1f]/.test(name) || name.startsWith("//")) return null;
+  const file = path.resolve(cwd, name);
+  if (automatic && (cwd === "/" || !file.startsWith(path.resolve(cwd) + "/"))) return null;
+  if (/^\/(?:dev|sys|proc|etc|run)\//.test(file) || file.split("/").some(part => part.startsWith("."))) return null;
+  return file;
+}
+
+export async function readPreviewBytes(file: string, limitMiB: number) {
+  const name = path.basename(file);
+  const link = new HttpError(403, "SYMLINK", `路径经过软链接，无法预览：${name}`);
+  try {
+    if (await fs.promises.realpath(file) !== file) throw link;
+    if (!(await fs.promises.lstat(file)).isFile()) throw new HttpError(400, "NOT_A_FILE", `不是普通文件：${name}`);
+    const handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const stat = await handle.stat();
+      // Recheck after open in case a parent directory changed.
+      if (!stat.isFile() || await fs.promises.realpath(`/proc/self/fd/${handle.fd}`) !== file) throw link;
+      if (stat.size > limitMiB * 1024 * 1024) {
+        throw new HttpError(413, "PREVIEW_TOO_LARGE", `${name} 有 ${stat.size.toLocaleString("en-US")} 字节，超过 ${limitMiB} MiB 的预览上限`);
+      }
+      const bytes = Buffer.alloc(stat.size);
+      if ((await handle.read(bytes)).bytesRead !== bytes.length) throw new HttpError(409, "FILE_CHANGED", "文件在读取时发生变化，请重试");
+      return bytes;
+    } finally { await handle.close(); }
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ELOOP") throw link;
+    if (code === "ENOENT" || code === "ENOTDIR") throw new HttpError(404, "FILE_NOT_FOUND", `文件不存在：${name}`);
+    if (code === "EACCES" || code === "EPERM") throw new HttpError(403, "FILE_DENIED", `没有读取权限：${name}`);
+    throw new HttpError(500, "FILE_UNREADABLE", `读取失败：${name}（${code ?? "I/O"}）`);
+  }
+}
+
+export async function readImageFile(file: string) {
+  const bytes = await readPreviewBytes(file, 8);
+  const magic = bytes.length >= 16 ? bytes.toString("latin1", 0, 12) : "";
+  if (magic.startsWith("\x89PNG\r\n\x1a\n")) return { bytes, mimeType: "image/png" };
+  if (magic.startsWith("\xff\xd8\xff")) return { bytes, mimeType: "image/jpeg" };
+  if (magic.startsWith("RIFF") && magic.endsWith("WEBP")) return { bytes, mimeType: "image/webp" };
+  if (/^GIF8[79]a/.test(magic)) return { bytes, mimeType: "image/gif" };
+  throw new HttpError(415, "INVALID_IMAGE", `无法识别图片格式：${path.basename(file)}`);
+}
+
+export function readRaster(file: string) {
+  return readImageFile(file).catch(() => null);
+}
+
 export async function markdownImage(cwd: string, text: string, offset: number) {
   const match = /^!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|([^\s()<>]+))(?:\s+"[^"\n]*")?\s*\)/.exec(text.slice(offset, offset + 4096));
   if (!match) return null;
   try {
     const name = decodeURIComponent((match[1] || match[2]).split(/[?#]/, 1)[0]);
     if (!/\.(?:png|jpe?g|webp|gif)$/i.test(name)) return null;
-    const file = await projectFile(cwd, name);
+    const file = replyPath(cwd, name, true);
     return file && readRaster(file);
   } catch { return null; }
-}
-
-export async function projectFile(cwd: string, name: string) {
-  if (!path.isAbsolute(cwd) || /[:\\\x00-\x1f]/.test(name) || name.startsWith("//") || name.split("/").includes("..")) return null;
-  const rel = path.relative(cwd, path.resolve(cwd, name));
-  if (!rel || rel.split("/").some(part => part.startsWith("."))) return null;
-  const root = await fs.promises.realpath(cwd).catch(() => null);
-  return root && root !== "/" ? path.join(root, rel) : null;
-}
-
-// Callers must first limit the name to the specific project or conversation.
-export async function readProjectBytes(file: string, limit: number) {
-  try {
-    if (await fs.promises.realpath(file) !== file) return null;
-    const handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    try {
-      const stat = await handle.stat();
-      if (!stat.isFile() || stat.size > limit) return null;
-      // Check the opened file too: a parent directory may have changed during the open.
-      if (await fs.promises.realpath(`/proc/self/fd/${handle.fd}`) !== file) return null;
-      const bytes = Buffer.alloc(stat.size);
-      if ((await handle.read(bytes)).bytesRead !== bytes.length) return null;
-      return bytes;
-    } finally { await handle.close(); }
-  } catch { return null; }
-}
-
-export async function readRaster(file: string) {
-  const bytes = await readProjectBytes(file, 8 * 1024 * 1024);
-  if (!bytes || bytes.length < 16) return null;
-  const magic = bytes.toString("latin1", 0, 12);
-  if (magic.startsWith("\x89PNG\r\n\x1a\n")) return { bytes, mimeType: "image/png" };
-  if (magic.startsWith("\xff\xd8\xff")) return { bytes, mimeType: "image/jpeg" };
-  if (magic.startsWith("RIFF") && magic.endsWith("WEBP")) return { bytes, mimeType: "image/webp" };
-  if (/^GIF8[79]a/.test(magic)) return { bytes, mimeType: "image/gif" };
-  return null;
 }
 
 export function parsePhotos(input: unknown): Photo[] {

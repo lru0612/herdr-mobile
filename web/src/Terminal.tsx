@@ -4,6 +4,7 @@ import "@xterm/xterm/css/xterm.css";
 import { api } from "./api";
 import { useStore } from "./store";
 import { STATUS_TEXT, StatusDot, go, sessionHref } from "./ui";
+import { useCommandMenu } from "./CommandMenu";
 import { chatId } from "./navigation";
 import { Icon } from "./icons";
 
@@ -37,6 +38,7 @@ export default function TerminalView({ address: target }: { address: string | nu
   const [size, setSize] = useState<{ cols: number; rows: number } | null>(null);
   const [state, setState] = useState<"connecting" | "live" | "ended" | "error">("connecting");
   const [text, setText] = useState("");
+  const slash = useCommandMenu(sid, text, setText);
   const [err, setErr] = useState<string | null>(null);
 
   async function openShell() {
@@ -56,7 +58,11 @@ export default function TerminalView({ address: target }: { address: string | nu
   useEffect(() => { if (shell) void openShell(); }, [shell]);
   useEffect(() => {
     if (!address) return;
-    const term = new Terminal({ disableStdin: true, convertEol: false, scrollback: 2000, fontSize: 11, fontFamily: '"JetBrains Mono", ui-monospace, Menlo, monospace', theme: { background: "#24231d", foreground: "#f3ecd6", cursor: "#b98a4e", selectionBackground: "#3c5a7866" }, allowProposedApi: false });
+    const term = new Terminal({
+      disableStdin: true, convertEol: false, scrollback: 2000, fontSize: 11,
+      fontFamily: '"JetBrains Mono", ui-monospace, Menlo, monospace', minimumContrastRatio: 4.5,
+      theme: { background: "#24231d", foreground: "#f3ecd6", cursor: "#b98a4e", selectionBackground: "#658bc877" },
+    });
     term.open(box.current!);
     const es = new EventSource(`api/terminals/${encodeURIComponent(address)}/stream`);
     const fit = (cols: number, rows: number) => {
@@ -146,7 +152,7 @@ export default function TerminalView({ address: target }: { address: string | nu
         )}
       </header>
       <div className="term-wrap">
-        <div ref={box} className="term" />
+        <div ref={box} className={info?.pi ? "term term-pi" : "term"} />
       </div>
       {err && <div className="error-box small">{err}</div>}
       <div className="keys">
@@ -157,7 +163,8 @@ export default function TerminalView({ address: target }: { address: string | nu
         ))}
       </div>
       <div className="compose-row">
-        <textarea rows={1} value={text} aria-label="终端输入" placeholder={shell ? "输入命令，发送时自动回车" : "输入文字，发送时自动回车"} autoCapitalize="off" autoCorrect="off" spellCheck={false} onChange={(e) => setText(e.target.value)} />
+        {slash.menu}
+        <textarea {...slash.editor} onKeyDown={slash.keydown} rows={1} value={text} aria-label="终端输入" placeholder={shell ? "输入命令，发送时自动回车" : "输入文字，发送时自动回车"} autoCapitalize="off" autoCorrect="off" spellCheck={false} />
         <button className="btn primary" disabled={!text || sending || state !== "live"} onClick={send}>
           {sending ? "发送中" : "发送"}
         </button>

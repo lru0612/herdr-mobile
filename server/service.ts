@@ -497,15 +497,18 @@ export class Service {
   replyAsset(sessionId: string, entryId: string, block: number, offset: number, kind: "image" | "file") {
     const agy = isAgy(sessionId);
     const meta = agy ? this.agy?.byId.get(sessionId) : this.index.byId.get(sessionId);
-    if (!meta || !this.projects.some((p) => p.path === meta.cwd)) return null;
+    if (!meta || !this.projects.some(p => p.path === meta.cwd)) throw new HttpError(404, "NO_SESSION", "会话不在当前目录中");
     if (!agy) {
-      if (this.sessionFile(sessionId) !== meta.path) return null;
+      if (this.sessionFile(sessionId) !== meta.path) throw new HttpError(404, "STALE_SESSION", "会话文件已变化，请刷新");
       const sf = this.history.get(meta.path);
-      if (sf.header?.cwd !== meta.cwd || !sf.branch().some((ref) => ref.id === entryId && ref.role === "assistant")) return null;
+      if (sf.header?.cwd !== meta.cwd) throw new HttpError(404, "STALE_SESSION", "会话工作目录已变化，请刷新");
+      if (!sf.branch().some((ref) => ref.id === entryId && ref.role === "assistant")) {
+        throw new HttpError(404, "NO_ENTRY", "这条回复不在当前分支上，无法预览");
+      }
     }
     const entry = this.entryFull(sessionId, entryId);
     const b = entry?.kind === "assistant" && entry.blocks[block];
-    if (!b || b.type !== "text") return null;
+    if (!b || b.type !== "text") throw new HttpError(404, "NO_BLOCK", "找不到对应的回复内容，无法预览");
     return kind === "image" ? markdownImage(meta.cwd, b.text, offset) : replyFile(meta.cwd, b.text, offset);
   }
 
@@ -934,26 +937,39 @@ export class Service {
     }
   }
 
+  async commands(sessionId: string) {
+    const conn = this.bridges.bySession(sessionId);
+    if (!conn?.hello?.slashCommands) return { supported: false, commands: [] };
+    const ack = await this.bridges.command(conn, "commands", { sessionId });
+    return { supported: true, commands: ack.result };
+  }
+
   /** Send a user message: through the bridge when it is there, else typed into the terminal. */
   async send(sessionId: string, text: string, clientMessageId: string, deliverAs: "steer" | "followUp" | undefined, images: Photo[] = []) {
     if (isAgy(sessionId)) return this.agySend(sessionId, text, clientMessageId, images, deliverAs === "steer");
-    if (this.navigating.has(sessionId)) throw new HttpError(409, "BUSY", "正在切换分支或重载，请稍后发送");
+    if (this.navigating.has(sessionId)) throw new HttpError(409, "BUSY", "正在切换分支或执行会话命令，请稍后发送");
     const key = `${sessionId}:${clientMessageId}`;
     const prev = this.dedupe.get(key);
     if (prev) return { ok: true, duplicate: true, pending: prev.state === "pending", result: prev.result ?? null };
     const queued = this.queue.find(sessionId, clientMessageId);
     if (queued) return { ok: true, duplicate: true, pending: queued.state === "uncertain" };
     const conn = this.bridges.bySession(sessionId);
-    // A literal /reload must never reach a model, a queue, or the shell fallback.
-    const reload = text.trim() === "/reload";
-    if (reload) {
-      if (images.length || deliverAs) throw new HttpError(409, "RELOAD_ONLY", "请在 pi 空闲时单独发送 /reload，不能附图、插话或排队");
-      if (!conn?.hello?.canReload) throw new HttpError(409, "NO_RELOAD", "当前连接不支持重载。请点右上角终端，确认 pi 空闲且没有草稿后手动执行一次 /reload");
+    // A path is still prose. Keep the exact-only /reload contract separate.
+    const body = text.trim();
+    const reload = body === "/reload";
+    const slash = /^\/(?!reload(?:\s|$))([\w:-]+)(?:\s+([\s\S]*))?$/.exec(body);
+    const command = reload || !!slash;
+    if (body === "/") throw new HttpError(400, "NO_COMMAND", "请选择一条命令");
+    if (command) {
+      if (images.length || deliverAs) throw new HttpError(409, "COMMAND_ONLY", "请在 pi 空闲时单独发送命令，不能附图、插话或排队");
+      if (!conn?.hello || !(reload ? conn.hello.canReload : conn.hello.slashCommands)) {
+        throw new HttpError(409, "NO_COMMANDS", "请在目标 pi 终端空闲且没有草稿时手动执行一次 /reload 重载扩展");
+      }
       const t = this.checkIdlePi(sessionId, conn);
       const status = typeof t.status === "object" ? t.status : null;
       if (t.state !== "live" || !conn.hello.pid || t.foreground?.pid !== conn.hello.pid ||
-          status?.app !== "pi" || (status.state !== "idle" && status.state !== "done")) {
-        throw new HttpError(409, "BUSY", "请确认 pi 在终端前台且空闲后再重载");
+          status?.app !== "pi" || (status.state !== "idle" && status.state !== "done" && !(status.state === "error" && slash?.[1] === "compact"))) {
+        throw new HttpError(409, "BUSY", "请确认 pi 在终端前台且空闲后再执行命令");
       }
     }
     const info = this.liveInfos().sessions.get(sessionId);
@@ -975,27 +991,29 @@ export class Service {
     }
     this.dedupe.begin(key, sessionId);
     if (conn) {
-      if (reload) this.navigating.add(sessionId);
+      if (command) this.navigating.add(sessionId);
       try {
         const ack = reload
           ? await this.bridges.command(conn, "reload", { sessionId }, 15_000)
+          : slash ? await this.bridges.command(conn, "slash", { sessionId, name: slash[1], args: slash[2] ?? "" }, slash[1] === "compact" ? 180_000 : 15_000)
           : await this.bridges.command(conn, "send", { text, deliverAs, images }, 15_000);
         if (ack.delivered === "steer") this.live.addSteer(sessionId, clientMessageId, text, images.length);
         const result = { via: "bridge", delivered: ack.delivered ?? null };
         this.dedupe.finish(key, result);
-        return { ok: true, ...result };
+        return { ok: true, ...result, ...(slash && { notice: ack.notice }) };
       } catch (e) {
         const msg = String((e as Error).message);
         // A refusal means it did not go in; a timeout may have delivered it.
         if (/timed out/.test(msg)) {
           this.dedupe.finish(key, { via: "bridge", uncertain: true });
-          throw new HttpError(504, "UNCERTAIN", reload ? "未确认 pi 重载完成，请查看终端，不会自动重试" : "发送结果不确定，请看会话里有没有这条消息");
+          throw new HttpError(504, "UNCERTAIN", command ? "未确认 pi 命令执行结果，请查看终端，不会自动重试" : "发送结果不确定，请看会话里有没有这条消息");
         }
         this.dedupe.forget(key);
+        if (slash) throw new HttpError(409, "COMMAND_REFUSED", msg);
         if (reload) throw new HttpError(409, "RELOAD_REFUSED", `重载失败：${msg}`);
         throw new HttpError(502, "BRIDGE_REFUSED", `发送失败：${msg}`);
       } finally {
-        if (reload) this.navigating.delete(sessionId);
+        if (command) this.navigating.delete(sessionId);
       }
     }
     return this.typeInto(key, info!.address, text, "terminal");

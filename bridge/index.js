@@ -122,6 +122,7 @@ export default function herdrMobileBridge(pi, SessionManager) {
       imageMessages: true,
       branchActions: Boolean(action),
       canReload: Boolean(action),
+      slashCommands: typeof ctx.compact === "function",
       reason,
       pid: process.pid,
       terminal,
@@ -219,11 +220,67 @@ export default function herdrMobileBridge(pi, SessionManager) {
 
   const action = pi.registerCommand && SessionManager && sessionActions(pi, ack, SessionManager);
 
+  let compacting = false;
+  function commands() {
+    const seen = new Set(["herdr-mobile-session", "compact", "model", "reload", "session", "name", "thinking"]);
+    const list = [];
+    for (const { name, description, source } of pi.getCommands?.() ?? []) {
+      if (!/^[\w:-]{1,128}$/.test(name) || seen.has(name) || name.startsWith("herdr-mobile-session:")) continue;
+      seen.add(name);
+      list.push({ name, description: String(description ?? "").slice(0, 140), source });
+      if (list.length === 500) break;
+    }
+    return list;
+  }
+
+  function slash({ sessionId, id, name, args }) {
+    if (ctx.sessionManager.getSessionId() !== sessionId) throw new Error("会话已变化，请刷新");
+    if (compacting || !ctx.isIdle() || ctx.hasPendingMessages()) throw new Error("请等 pi 空闲且队列清空后再操作");
+    if (ctx.ui.getEditorText() !== "") throw new Error("桌面还有未发送的草稿，请先处理");
+    if (typeof args !== "string") throw new Error("命令参数无效");
+    const done = notice => ack(id, true, { delivered: "command", notice });
+    switch (name) {
+      case "compact":
+        compacting = true;
+        try {
+          ctx.compact({
+            customInstructions: args || undefined,
+            onComplete: () => { compacting = false; done("上下文已压缩"); },
+            onError: (e) => { compacting = false; ack(id, false, { error: `压缩失败：${e.message}` }); },
+          });
+        } catch (e) { compacting = false; throw e; }
+        return;
+      case "session": {
+        if (args) throw new Error("/session 不需要参数");
+        const usage = ctx.getContextUsage();
+        return done(`${ctx.model?.id ?? "未选择模型"} · 思考 ${pi.getThinkingLevel()} · 上下文 ${usage?.tokens ?? "未知"} / ${usage?.contextWindow ?? "未知"}`);
+      }
+      case "name":
+        if (args.length > 200 || /[\x00-\x1f]/.test(args)) throw new Error("会话名限单行 200 字");
+        if (args) pi.setSessionName(args);
+        return done(`会话名称：${pi.getSessionName() || "未命名"}`);
+      case "thinking":
+        if (args && !["off", "minimal", "low", "medium", "high", "xhigh"].includes(args)) throw new Error("思考档位：off、minimal、low、medium、high、xhigh");
+        if (args) pi.setThinkingLevel(args);
+        return done(`当前思考档位：${pi.getThinkingLevel()}`);
+      default:
+        // Re-resolve on this connection; never enable expansion for ordinary messages.
+        if (!commands().some(c => c.name === name)) throw new Error("当前 pi 没有这个命令，请输入 / 查看可用命令");
+        pi.sendUserMessage(`/${name}${args ? ` ${args}` : ""}`, { expandPromptTemplates: true });
+        return done(`已提交 /${name}`);
+    }
+  }
+
   function handleCommand(msg) {
     if (stopped || !msg || msg.t !== "cmd" || typeof msg.id !== "string") return;
     const { id } = msg;
     try {
       switch (msg.cmd) {
+        case "commands":
+          if (ctx.sessionManager.getSessionId() !== msg.sessionId) throw new Error("会话已变化，请刷新");
+          return ack(id, true, { result: commands() });
+        case "slash":
+          return slash(msg);
         case "fork":
         case "rewind":
         case "reload":
@@ -233,6 +290,8 @@ export default function herdrMobileBridge(pi, SessionManager) {
         case "send": {
           const text = typeof msg.text === "string" ? msg.text : "";
           if (text.trim() === "/reload") return ack(id, false, { error: "不能将 /reload 作为消息发送，请更新手机服务" });
+          if (/^\/compact(?:\s|$)/.test(text.trim())) return ack(id, false, { error: "不能将 /compact 作为消息发送" });
+          if (compacting) return ack(id, false, { error: "正在压缩上下文，请稍候" });
           const images = msg.images ?? [];
           if (!Array.isArray(images) || images.length > 3 || images.some((image) =>
             image?.type !== "image" || !["image/png", "image/jpeg"].includes(image.mimeType) || typeof image.data !== "string" || !image.data)) {

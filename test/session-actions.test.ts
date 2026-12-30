@@ -131,6 +131,38 @@ test("new pi: invalid and existing IDs never reach terminal.run", async (t) => {
   assert.equal(starts.length, 0);
 });
 
+test("pi slash dispatch refuses old bridges, drafts in the queue and duplicate compactions", async t => {
+  const { svc } = fixture(t);
+  const terminal = { address: "test", state: "live", foreground: { pid: 42 }, status: { app: "pi", state: "idle" }, labels: { "pi.session": sid } };
+  svc.herdr.terminals.set("test", terminal);
+  svc.herdr.call = async () => assert.fail("no terminal fallback");
+  const send = () => svc.send(sid, "/compact keep decisions", "compact001", undefined);
+  await assert.rejects(send(), /reload/);
+  const hello = sanitizeHello({ terminal: "test", sessionId: sid, pid: 42 });
+  svc.bridges.conns.set("one", { id: "one", hello, connectedAt: 1 } as any);
+  await assert.rejects(send(), /reload/);
+  hello.slashCommands = true;
+  let commands = 0;
+  svc.bridges.command = async (_, cmd, args) => {
+    if (cmd === "commands") return { result: [{ name: "review" }] };
+    commands++;
+    assert.equal(cmd, "slash");
+    assert.deepEqual(args, { name: "compact", args: "keep decisions", sessionId: sid });
+    return { delivered: "command", notice: "done" };
+  };
+  assert.deepEqual(await svc.commands(sid), { supported: true, commands: [{ name: "review" }] });
+  await assert.rejects(svc.send(sid, "/compact", "id", "steer"), /插话/);
+  svc.live.get(sid).running = true;
+  await assert.rejects(send(), /空闲/);
+  assert.deepEqual(svc.queue.view(sid), []);
+  svc.live.get(sid).running = false;
+  terminal.status.state = "blocked";
+  await assert.rejects(send(), /前台/);
+  terminal.status.state = "error"; // A provider failure may be the reason for compacting.
+  await send(); await send();
+  assert.equal(commands, 1);
+});
+
 test("pi /reload never goes to the terminal, queue or model; retries do not reload twice", async (t) => {
   const { svc } = fixture(t);
   const terminal = { address: "test", state: "live", foreground: { pid: 42 }, status: { app: "pi", state: "idle" }, labels: { "pi.session": sid } };

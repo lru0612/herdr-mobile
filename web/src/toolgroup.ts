@@ -6,6 +6,7 @@ type Calls = { steps: Entry[]; names: string[]; failed: number };
 export type ToolRun = Calls & { kind: "tools"; id: string };
 export type ProcessRow = Calls & {
   kind: "process"; id: string; complete: boolean; duration: string;
+  phase: "已完成" | "正在工作" | "已停止" | "执行失败" | "未完成";
   plan?: { done: number; total: number; items?: { text: string; done: boolean }[] };
 };
 
@@ -120,7 +121,7 @@ export function groupSteps(steps: Entry[], results: Map<string, Result>, complet
           flush();
           rows.push(part);
         } else if (b.type === "toolCall") addCall(part, b.id, b.name, results.get(b.id));
-        else if (complete && b.type === "thinking" && run && e.stopReason === "toolUse") run.steps.push(part);
+        else if (b.type === "thinking" && run && e.stopReason === "toolUse") run.steps.push(part);
         else {
           flush();
           rows.push(part);
@@ -150,11 +151,11 @@ export function groupTurns(entries: Entry[], active: boolean) {
 
   const rows: (Entry | ProcessRow)[] = [];
   let turn: Entry[] = [];
-  function flush(live: boolean) {
+  function flush(live: boolean, interrupted?: Assistant) {
     const steps = turn;
     turn = [];
     const last = steps.at(-1);
-    const report = !live && isReport(last) ? last : null;
+    const report = !live && !interrupted && isReport(last) ? last : null;
     const names: string[] = [];
     let failed = 0;
     let plan: ProcessRow["plan"];
@@ -181,15 +182,17 @@ export function groupTurns(entries: Entry[], active: boolean) {
       const thinking = report.blocks.filter((b) => b.type === "thinking" && !b.redacted && b.text.trim());
       if (thinking.length) steps.push({ ...report, blocks: thinking });
     }
+    const phase = report ? "已完成" : interrupted?.stopReason === "aborted" ? "已停止"
+      : interrupted?.error || interrupted?.stopReason === "error" ? "执行失败" : live ? "正在工作" : "未完成";
     rows.push({ kind: "process", id: report ? `process:${report.id}` : `trail:${steps[0].id}`,
-      steps, names, failed, complete: !!report, duration: elapsed, plan });
+      steps, names, failed, complete: !!report, phase, duration: elapsed, plan });
     if (report) rows.push({ ...report, blocks: report.blocks.filter((b) => b.type === "text") });
   }
 
   for (const e of entries) {
     if (e.kind === "toolResult" && loaded.has(e.toolCallId)) continue;
     if (e.kind === "assistant" && (e.error || ["aborted", "error", "length"].includes(e.stopReason ?? ""))) {
-      flush(true);
+      flush(false, e);
       rows.push(e);
     } else if (e.kind === "assistant" || e.kind === "toolResult" || e.kind === "compaction") {
       turn.push(e);
@@ -273,7 +276,12 @@ export function changedFiles(args: string, name: string): Change[] {
 export function summarize(steps: Entry[], results: Map<string, Result>): Digest {
   const parts = new Map<string, { count: number; names: Map<string, string> }>();
   const changes = new Map<string, Change>();
-  const note = (name: string, argPath = "", change?: Change) => {
+  const notifyChange = (change: Change) => {
+    const c = changes.get(change.path) ?? { ...change, added: 0, removed: 0 };
+    c.added += change.added; c.removed += change.removed;
+    changes.set(change.path, c);
+  };
+  const note = (name: string, argPath = "") => {
     const { group } = toolKind(name);
     const p = parts.get(group) ?? { count: 0, names: new Map() };
     p.count++;
@@ -282,11 +290,6 @@ export function summarize(steps: Entry[], results: Map<string, Result>): Digest 
       p.names.set(label, argPath);
     }
     parts.set(group, p);
-    if (change) {
-      const c = changes.get(change.path) ?? { ...change, added: 0, removed: 0 };
-      c.added += change.added; c.removed += change.removed;
-      changes.set(change.path, c);
-    }
   };
   for (const e of steps) {
     if (e.kind === "toolResult") { note(e.toolName); continue; }
@@ -295,10 +298,10 @@ export function summarize(steps: Entry[], results: Map<string, Result>): Digest 
       if (b.type !== "toolCall") continue;
       const { group } = toolKind(b.name);
       const editing = group === "编辑" || group === "写入";
-      const argPath = callPath(parseArgs(b.args));
+      const argPath = group === "读取" || editing || group === "目录" ? callPath(parseArgs(b.args)) : "";
       const r = results.get(b.id);
-      const change = editing && !b.argsTruncated && r && !r.isError && !r.pending ? changedFiles(b.args, b.name)[0] : undefined;
-      note(b.name, group === "读取" || editing || group === "目录" ? argPath : "", change);
+      if (editing && !b.argsTruncated && r && !r.isError && !r.pending) changedFiles(b.args, b.name).forEach(notifyChange);
+      note(b.name, argPath);
     }
   }
   const order = ["编辑", "写入", "命令", "读取", "搜索", "目录", "网页", "任务", "计划", "提问", "消息", "其他"];
@@ -351,9 +354,18 @@ export function clusterCalls(steps: Entry[], results: Map<string, Result>, tools
   return out;
 }
 
-const digestText: Record<string, [string, string]> = {
-  编辑: ["修改", "个文件"], 写入: ["写入", "个文件"], 读取: ["读取", "个文件"], 目录: ["查看", "个目录"],
-  搜索: ["搜索", "次"], 命令: ["运行", "条命令"], 网页: ["访问", "次"], 任务: ["处理", "次"],
-  计划: ["更新计划", "次"], 提问: ["提问", "次"], 消息: ["发送", "次"], 其他: ["调用工具", "次"],
+const activities: Record<string, string> = {
+  编辑: "修改文件", 写入: "写入文件", 读取: "读取文件", 目录: "查看目录", 搜索: "搜索", 命令: "执行命令",
+  网页: "查阅网页", 任务: "处理任务", 计划: "更新计划", 提问: "提问", 消息: "发送消息", 其他: "调用工具",
 };
-export const digestLabel = (group: string) => digestText[group] ?? [group, "次"];
+
+export function activityLabel(names: string[]) {
+  const counts = new Map<string, number>();
+  for (const name of names) {
+    const key = toolKind(name).group;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const top = [...counts.keys()].sort((a, b) => counts.get(b)! - counts.get(a)!).slice(0, 3);
+  const words = [...counts.keys()].filter(k => top.includes(k)).map(k => activities[k]);
+  return words.join("、") + (counts.size > 3 ? "等" : "");
+}

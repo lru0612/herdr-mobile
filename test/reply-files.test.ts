@@ -18,7 +18,7 @@ test("file references keep the original Markdown offsets, not the link label or 
   assert.equal(fileSpans("file.md ".repeat(300)).length, 128);
 });
 
-test("reply file previews are paired and restricted to the active project, branch and assistant text", async t => {
+test("paired file previews follow explicit cross-project links only in current assistant replies", async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hm-files-"));
   const cwd = path.join(root, "demo"), dir = sessionDirFor(root, cwd);
   fs.mkdirSync(dir);
@@ -27,7 +27,9 @@ test("reply file previews are paired and restricted to the active project, branc
   fs.writeFileSync(path.join(cwd, "report.html"), html);
   fs.writeFileSync(path.join(cwd, "note 1.md"), "# 标题");
   fs.writeFileSync(path.join(cwd, "report.json"), "{}");
-  const text = `见 [页面](file://${cwd}/report.html) 和 [文档](note%201.md#intro) 或 \`report.json\`。`;
+  fs.writeFileSync(path.join(root, "other.json"), "[]");
+  fs.writeFileSync(path.join(cwd, "big.md"), Buffer.alloc(1024 * 1024 + 1));
+  const text = `见 [页面](file://${cwd}/report.html) 和 [文档](note%201.md#intro) 或 \`report.json\`。[跨项目](file://${root}/other.json) [丢失](gone.md) [大文件](big.md)`;
   const reply = { role: "assistant", content: [{ type: "thinking", thinking: text }, { type: "text", text }] };
   const rows = [{ type: "session", id: "sample", cwd },
     { type: "message", id: "u", parentId: null, message: { role: "user", content: text } },
@@ -70,6 +72,16 @@ test("reply file previews are paired and restricted to the active project, branc
   for (const [offset, id, block] of [[start, "old", 1], [start, "u", 0], [start, "a", 0], [text.indexOf("report.html"), "a", 1], [start, "a", 2]] as const) {
     assert.equal((await get(offset, id, block)).status, 404);
   }
+  for (const [entry, block, session] of [["a", 1, "sample"], ["s0", 0, `antigravity:${uuid}`]] as const) {
+    assert.deepEqual(await (await get(text.indexOf("[跨项目"), entry, block, session)).json(), { kind: "text", name: "other.json", content: "[]" });
+  }
+  for (const [label, status, code] of [["[丢失", 404, "FILE_NOT_FOUND"], ["[大文件", 413, "PREVIEW_TOO_LARGE"]] as const) {
+    const res = await get(text.indexOf(label));
+    assert.equal(res.status, status);
+    const { error } = await res.json();
+    assert.equal(error.code, code);
+    assert.doesNotMatch(error.message, /或/);
+  }
   svc.projects = [];
   assert.equal((await get(start)).status, 404);
 });
@@ -84,8 +96,16 @@ test("file preview rejects untrusted paths, private files, symlinks, binary data
   fs.symlinkSync(cwd, path.join(cwd, "nested"));
   fs.writeFileSync(path.join(cwd, "blob.txt"), Buffer.from([255, 254]));
   fs.writeFileSync(path.join(cwd, "large.md"), Buffer.alloc(1024 * 1024 + 1, 65));
-  for (const name of ["../outside.md", path.join(root, "outside.md"), ".private/x.md", "auth.json", "tokens.txt", "report.pdf", "diagram.svg", "alias.md",
-    "nested/x.md", "no/../x.md", "%2e%2e/outside.md", "blob.txt", "large.md", "https://example.org/x.md", "file://other/x.md", "//x.md"]) {
+  for (const name of ["../outside.md", path.join(root, "outside.md"), "%2e%2e/outside.md"]) {
+    assert.equal((await replyFile(cwd, `[file](${name})`, 0))?.content, "ok");
+  }
+  fs.writeFileSync(path.join(cwd, "binary.txt"), "a\0b");
+  fs.writeFileSync(path.join(cwd, "fake.png"), "hello");
+  for (const [name, code] of [["alias.md", "SYMLINK"], ["nested/x.md", "SYMLINK"], ["blob.txt", "INVALID_UTF8"],
+    ["binary.txt", "BINARY_FILE"], ["large.md", "PREVIEW_TOO_LARGE"], ["report.pdf", "UNSUPPORTED_TYPE"], ["fake.png", "INVALID_IMAGE"]]) {
+    await assert.rejects(replyFile(cwd, `[file](${name})`, 0), { code });
+  }
+  for (const name of [".private/x.md", "auth.json", "tokens.txt", "https://example.org/x.md", "file://other/x.md", "//x.md"]) {
     assert.equal(await replyFile(cwd, `[file](${name})`, 0), null, name);
   }
 });
