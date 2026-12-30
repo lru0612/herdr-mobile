@@ -2,7 +2,7 @@
 
 import { useSyncExternalStore } from "react";
 import { api, events } from "./api";
-import { phoneStatus, turnKey } from "./navigation";
+import { phoneStatus, turnKey, type TurnMark } from "./navigation";
 import type { LiveInfo, Tree } from "./types";
 
 export interface Toast {
@@ -49,10 +49,10 @@ export function trackLaunch(sid: string, project: string, error?: string, fork =
 }
 
 const MARKS_KEY = "hm.agentTurns";
-const marks = new Map<string, "done" | "idle">();
+const marks = new Map<string, TurnMark>();
 try {
   for (const [key, status] of JSON.parse(localStorage.getItem(MARKS_KEY) ?? "[]")) {
-    if (typeof key === "string" && (status === "done" || status === "idle")) marks.set(key, status);
+    if (typeof key === "string" && (status === "done" || status === "idle" || (Number.isSafeInteger(status) && status > 0))) marks.set(key, status);
   }
 } catch { /* Storage is optional. */ }
 
@@ -73,10 +73,13 @@ function setLive(items: LiveInfo[], patch: Partial<State> = {}) {
   // SSE sends a whole snapshot even when only one row changed.
   let changed = false;
   items = items.map((i) => {
-    const size = marks.size;
+    const key = turnKey(i);
+    const before = marks.get(key);
     const status = phoneStatus(i, marks);
-    if (marks.size !== size) changed = true;
-    if (status !== i.status) i = { ...i, status };
+    const mark = marks.get(key);
+    if (before !== mark) changed = true;
+    const completedAt = typeof mark === "number" ? mark : undefined;
+    if (status !== i.status || completedAt !== i.completedAt) i = { ...i, status, completedAt };
     const next = state.byAddress.get(i.address);
     return next && (Object.keys(i) as (keyof LiveInfo)[]).every((k) => next[k] === i[k]) ? next : i;
   });

@@ -50,17 +50,21 @@ export function turnKey(item: LiveInfo) {
   return JSON.stringify([item.address, item.created, item.sessionId, item.turn ?? 0]);
 }
 
+// A timestamp is an unchecked completion; older browsers stored just "done".
+export type TurnMark = "idle" | "done" | number;
+
 // Keep a completion until explicitly checked on this device, even if the desktop goes idle.
-export function phoneStatus(item: LiveInfo, marks: Map<string, "idle" | "done">) {
+export function phoneStatus(item: LiveInfo, marks: Map<string, TurnMark>) {
   const key = turnKey(item);
   if (item.status !== "idle" && item.status !== "done") {
     marks.delete(key);
     return item.status;
   }
   const mark = marks.get(key);
-  if (mark) return mark;
-  if (item.status === "done") marks.set(key, "done");
-  return item.status;
+  if (mark === "idle") return "idle";
+  if (typeof mark === "number") return "done";
+  if (item.status === "done") marks.set(key, item.completedAt || "done");
+  return mark ?? item.status;
 }
 
 const states = ["blocked", "error", "working", "done", "idle"] as const;
@@ -80,7 +84,13 @@ export function agentGroups(tree: Tree, live: LiveInfo[]) {
       time: session?.mtime || item.created,
     };
   }).sort((a, b) => b.time - a.time);
-  const groups = states.map((status) => ({ status, rows: rows.filter((row) => row.status === status) })).filter((g) => g.rows.length);
+  const groups = states.map((status) => {
+    let group = rows.filter(row => row.status === status);
+    // Keep the clock view on last activity, independent of the completion list.
+    if (status === "done") group = group.map(row => ({ ...row, time: row.item.completedAt || row.time }))
+      .sort((a, b) => b.time - a.time || a.item.address.localeCompare(b.item.address));
+    return { status, rows: group };
+  }).filter(g => g.rows.length);
   return { groups, recent: rows };
 }
 

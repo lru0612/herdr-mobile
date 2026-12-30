@@ -113,6 +113,27 @@ test("a check acknowledges one phone turn, not the next answer or another sessio
   assert.equal(phoneStatus({ ...item, status: "idle" }, marks), "idle", "a stop alone is not a completed answer");
 });
 
+test("the done group uses completion time, not file activity or terminal creation", () => {
+  const done = (id: string, completedAt: number): LiveInfo => ({
+    address: id, sessionId: id, created: 1, turn: 2, status: "done", app: "pi", pi: true, completedAt,
+    bridge: true, harness: null, space: null, tab: null, pane: null, title: id,
+  });
+  const live = [done("three", 100), done("one", 300), { ...done("loose", 200), pi: false, app: "antigravity", sessionId: null }];
+  const tree: Tree = { rev: 1, projects: [project], pins: [], spaces: [], archivedCollapsed: [], pinsCollapsed: false, orgEditable: false, live };
+  const { groups, recent } = agentGroups(tree, live);
+  assert.deepEqual(groups[0].rows.map(r => [r.item.address, r.time]), [["one", 300], ["loose", 200], ["three", 100]]);
+  assert.deepEqual(recent.map(r => [r.item.address, r.time]), [["three", 40], ["one", 30], ["loose", 1]]);
+  const item = live[0], key = turnKey(item);
+  const marks = new Map<string, "idle" | "done" | number>([[key, "done"]]);
+  assert.equal(phoneStatus(item, marks), "done");
+  assert.equal(marks.get(key), 100, "upgrade old marks");
+  assert.equal(phoneStatus({ ...item, completedAt: 400 }, marks), "done");
+  assert.equal(phoneStatus({ ...item, status: "idle", completedAt: undefined }, marks), "done");
+  assert.equal(marks.get(key), 100, "desktop activity must not move an unchecked reply");
+  phoneStatus({ ...item, status: "working" }, marks);
+  assert.equal(marks.has(key), false);
+});
+
 test("Agents prioritizes blocked work, keeps loose agents and never lists ordinary shells", () => {
   const item = (sessionId: string, status: LiveInfo["status"]): LiveInfo => ({
     address: sessionId, sessionId, status, app: "pi", pi: true, harness: null, space: null, tab: null, pane: null,

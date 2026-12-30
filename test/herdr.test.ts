@@ -13,6 +13,7 @@ test("terminal events update the cached record", () => {
   const t = h.terminals.get("t1")!;
   assert.equal(t.state, "live"); // turn's "state" is a status word, not the terminal state
   assert.equal(t.turn, 3);
+  assert.equal(t.status_ms, 1);
   assert.deepEqual(t.status, { app: "pi", state: "working" });
   assert.deepEqual(t.argv, ["bash"]); // foreground does not clobber launch argv
   assert.deepEqual(t.foreground?.argv, ["pi", "--session", "abc"]);

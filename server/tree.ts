@@ -31,6 +31,7 @@ export interface LiveInfo {
   title: string;
   created: number;
   turn: number;
+  completedAt?: number;
   bridge: boolean;
   branchActions?: boolean;
   canReload?: boolean;
@@ -119,6 +120,7 @@ export function liveSessions(terminals: Iterable<Terminal>, herdrApp: any, bridg
       title: pi ? piTitle(t.title) || (t.title ?? "") : (sid && agy?.byId.get(sid)?.name) || t.title || "",
       created: t.created_ms ?? 0,
       turn: t.turn ?? 0,
+      completedAt: status === "done" ? t.status_ms ?? undefined : undefined,
       bridge: Boolean(b),
       branchActions: b?.branchActions,
       canReload: b?.canReload === true,

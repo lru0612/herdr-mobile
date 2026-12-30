@@ -15,6 +15,7 @@ export interface LiveInfo {
   title: string;
   created: number;
   turn?: number;
+  completedAt?: number;
   bridge: boolean;
   branchActions?: boolean;
   canReload?: boolean;

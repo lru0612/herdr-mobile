@@ -330,8 +330,13 @@ export class Service {
       if (!item.bridge || !item.sessionId || item.status === "blocked" || item.status === "error") continue;
       const s = this.live.sessions.get(item.sessionId);
       if (s?.terminal !== item.address) continue;
-      if (s.running) item.status = "working";
-      else if (s.answered && item.status === "idle") item.status = "done";
+      if (s.running) {
+        item.status = "working";
+        item.completedAt = undefined;
+      } else if (s.completedAt && (item.status === "idle" || item.status === "done")) {
+        item.status = "done";
+        item.completedAt = s.completedAt;
+      }
     }
     return live;
   }

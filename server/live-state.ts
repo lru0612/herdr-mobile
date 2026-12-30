@@ -18,6 +18,7 @@ export interface SessionLive {
   running: boolean;
   /** A final reply is not complete until agent_settled. */
   answered?: boolean;
+  completedAt?: number;
   prompt: { kind: string | null; title: string | null; since: number } | null;
   stream: { mid: string; blocks: StreamBlock[]; model: string | null; startedAt: number } | null;
   tools: Map<string, { toolCallId: string; name: string; args: string; output: string; truncated: boolean; startedAt: number }>;
@@ -55,6 +56,7 @@ export class LiveState {
     s.thinkingLevel = thinkingLevel;
     s.running = !idle;
     s.answered = false;
+    s.completedAt = undefined;
     if (idle) s.steers = [];
     s.updatedAt = Date.now();
     this.hub.publish("run", this.runOf(s), sessionId);
@@ -102,6 +104,7 @@ export class LiveState {
     switch (msg.type) {
       case "agent_start":
         s.answered = false;
+        s.completedAt = undefined;
         if (!s.running) {
           s.running = true;
           pub("run", this.runOf(s));
@@ -110,6 +113,8 @@ export class LiveState {
         return;
       case "agent_settled":
         if (msg.aborted) s.answered = false;
+        if (!s.answered) s.completedAt = undefined;
+        else s.completedAt ??= Number.isSafeInteger(msg.ts) && msg.ts > 0 ? msg.ts : s.updatedAt;
         s.running = false;
         s.stream = null;
         s.tools.clear();

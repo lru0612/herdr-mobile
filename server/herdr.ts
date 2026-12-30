@@ -18,6 +18,7 @@ export interface Terminal {
   title?: string;
   turn?: number;
   created_ms?: number;
+  status_ms?: number | null;
   [k: string]: unknown;
 }
 
@@ -147,6 +148,7 @@ export class HerdrState extends EventEmitter {
       case "status":
         if (t) {
           t.status = data.status ?? null;
+          t.status_ms = data.status_ms ?? null;
           this.emit("terminals", address);
         }
         return;
