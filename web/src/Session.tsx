@@ -3,7 +3,7 @@ import { api, ApiError, events } from "./api";
 import { appendNew, forgetTail, mergeTail, olderBatch, PAGE_SIZE, recentTail, rememberTail, visibleEntries } from "./transcript";
 import { activityLabel, changedFiles, clusterCalls, collapsedSteps, duration, groupSteps, groupTurns, lineChanges, parseArgs, summarize, toolKind, toolSummary, type ProcessRow, type ToolRun } from "./toolgroup";
 import { MAX_PHOTOS, Picture, preparePhoto, type Photo } from "./Photos";
-import { isAgySession } from "./navigation";
+import { applyModelSelection, isAgySession } from "./navigation";
 import { loadTree, toast, trackLaunch, useStore } from "./store";
 import { MessageMenu, type MenuAction } from "./MessageMenu";
 import { TurnRail, useCurrentTurn, type Turn } from "./TurnRail";
@@ -210,9 +210,8 @@ function useSession(sid: string, starting: boolean) {
     };
   }, [sid, starting, loadTail, update]);
 
-  function modelSelected(model: Model) {
-    // The bridge may already have sent a newer model over SSE before the POST returned.
-    update((p) => p.run && p.run.model === d.run?.model ? { ...p, run: { ...p.run, model } } : p);
+  function modelSelected(model: Model, previous: Model | null) {
+    update(p => ({ ...p, run: applyModelSelection(p.run, previous, model) }));
   }
   // Hide what a rewind removes at once; the reload that follows confirms or restores it.
   const cut = useCallback((at: number) => {
@@ -681,7 +680,7 @@ const Composer = memo(function Composer({ sid, running, imageInput, agy, bridge,
     if (body === "/") return setErr("请选择一条命令");
     if (body === "/model") {
       if (photos.length) return setErr("请单独发送 /model，不能附图");
-      if (!modelButton || (agy && running)) return setErr("当前会话暂时不能切换模型");
+      if (!modelButton) return setErr("当前会话尚未连接模型服务");
       setText("");
       setErr(null);
       try { localStorage.removeItem(key); } catch { /* Storage is optional. */ }
@@ -892,6 +891,7 @@ export default function SessionView({ sid, desktop, sidebar, toggleSidebar }: {
   const [choosingModel, setChoosingModel] = useState(false);
   const openModel = useCallback(() => setChoosingModel(true), []);
   const [agyModel, setAgyModel] = useState<Model | null>(null);
+  const [modelReceipt, setModelReceipt] = useState<{ id: string; label: string } | null>(null);
   const [menu, setMenu] = useState<{ entry: Entry; leaf: string | null; anchor: HTMLElement } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   // Keep the composer mounted while pi replaces its bridge connection.
@@ -1118,8 +1118,10 @@ export default function SessionView({ sid, desktop, sidebar, toggleSidebar }: {
     }
   }
 
+  const modelWait = !agy ? "" : busy || (status === "blocked" ? "AGY 正在等待确认，请先处理终端中的提示。"
+    : active ? "AGY 正在回复，空闲后会自动加载模型列表。" : "");
   const modelButton = (agy ? !!live : live?.bridge || d.run?.model) && (
-    <button className="model-chip" disabled={agy && (active || !!busy)} onClick={() => setChoosingModel(true)} aria-label="切换模型" aria-haspopup="dialog" aria-expanded={choosingModel}>
+    <button className="model-chip" onClick={openModel} aria-label="切换模型" aria-haspopup="dialog" aria-expanded={choosingModel}>
       <span className="model-name">{model?.name || model?.id || "选择模型"}</span>
       <span className="model-caret" aria-hidden="true" />
     </button>
@@ -1151,6 +1153,7 @@ export default function SessionView({ sid, desktop, sidebar, toggleSidebar }: {
           </div>
         </div>
         {desktop && treeSession?.s.parent && <span className="session-tag"><Icon name="fork" size={14} />分支</span>}
+        {desktop && agy && status === "blocked" && modelButton}
         {desktop && <span className="session-tag"><AgentIcon kind={agy ? "antigravity" : "pi"} />{agy ? "AGY" : "pi"}</span>}
         {live && (
           <a className="icon-btn" href={terminalHref(live.address)} title="终端">
@@ -1213,6 +1216,7 @@ export default function SessionView({ sid, desktop, sidebar, toggleSidebar }: {
       {reloadState && typeof reloadState === "object" && <div className="error-box small" role="alert">{reloadState.error}</div>}
       <div className="steer-pills" aria-live="polite">
         {d.run?.steers?.map((s) => <SentPill key={s.id} title="插话已送出" preview={s.text || `${s.images} 张图片`} />)}
+        {modelReceipt && <SentPill key={modelReceipt.id} title="模型已切换" preview={modelReceipt.label} />}
         {reloadState === "done" && <SentPill title="pi 已重载" />}
       </div>
       {agy && live && status === "blocked" ? (
@@ -1226,8 +1230,12 @@ export default function SessionView({ sid, desktop, sidebar, toggleSidebar }: {
         return <MessageMenu anchor={menu.anchor} side={menu.entry.kind === "user" ? "end" : "start"} note={note} actions={actions}
           busy={busy} onRun={(key) => void run(key)} onClose={() => setMenu(null)} />;
       })()}
-      {choosingModel && <ModelPicker sid={sid} current={model ?? null} onClose={() => setChoosingModel(false)}
-        onCurrent={agy ? setAgyModel : undefined} onSelected={agy ? setAgyModel : modelSelected} />}
+      {choosingModel && <ModelPicker sid={sid} current={model ?? null} wait={modelWait} onClose={() => setChoosingModel(false)}
+        onCurrent={agy ? setAgyModel : undefined} onSelected={(selected, previous) => {
+          if (agy) setAgyModel(selected);
+          else modelSelected(selected, previous);
+          setModelReceipt({ id: uuid(), label: `${selected.provider} / ${selected.id}` });
+        }} />}
     </div>
     {preview && renderer && <FilePreview key={preview} url={preview} desktop={desktop} render={renderer} close={closeFile} />}
     </OpenFile.Provider>

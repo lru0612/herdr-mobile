@@ -1,4 +1,4 @@
-import type { LiveInfo, Model, Tree, TreeProject, TreeSession } from "./types";
+import type { LiveInfo, Model, RunState, Tree, TreeProject, TreeSession } from "./types";
 
 export const isAgySession = (sid: string) => sid.startsWith("antigravity:");
 
@@ -22,6 +22,12 @@ export function sessionIndex(projects: TreeProject[]) {
 export function matches(query: string, ...fields: (string | undefined)[]) {
   const text = fields.join(" ").toLocaleLowerCase();
   return query.trim().toLocaleLowerCase().split(/\s+/).every((word) => text.includes(word));
+}
+
+// A run snapshot can arrive before the POST returns. Compare model identities, not JS objects.
+export function applyModelSelection(run: RunState | null, previous: Model | null, selected: Model): RunState {
+  if (run?.model && (run.model.provider !== previous?.provider || run.model.id !== previous?.id)) return run;
+  return { ...(run ?? { running: false, prompt: null, thinkingLevel: null }), model: selected };
 }
 
 export function modelChoices(models: Model[], current: Model | null, query: string) {

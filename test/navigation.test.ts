@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { agentGroups, chatId, folderIndex, matches, modelChoices, panelPercent, phoneStatus, sessionMove, standaloneHeight, turnKey } from "../web/src/navigation.ts";
+import { agentGroups, applyModelSelection, chatId, folderIndex, matches, modelChoices, panelPercent, phoneStatus, sessionMove, standaloneHeight, turnKey } from "../web/src/navigation.ts";
 import { normalize, orderedSessions, withOp } from "../org-core/org.js";
 import type { LiveInfo, Tree, TreeProject, TreeSession } from "../web/src/types.ts";
 
@@ -57,6 +57,15 @@ test("session drops use the correct side and folder and retain rows beyond the v
 test("search combines words across project, folder and title", () => {
   assert.ok(matches("child  配对 DEMO", "Demo", "Child", "手机配对"));
   assert.ok(!matches("demo missing", "Demo", undefined, "手机配对"));
+});
+
+test("confirmed model selections handle missing and refreshed snapshots without overwriting a newer choice", () => {
+  const a = { provider: "first", id: "a" }, b = { provider: "first", id: "b", imageInput: true };
+  const run = { running: true, prompt: null, model: { ...a }, thinkingLevel: "high" };
+  assert.deepEqual(applyModelSelection(null, a, b).model, b);
+  assert.deepEqual(applyModelSelection(run, a, b), { ...run, model: b });
+  const newer = { ...run, model: { ...a, provider: "other" } };
+  assert.equal(applyModelSelection(newer, a, b), newer);
 });
 
 test("model search combines name, provider and ID, pinning only the exact current choice", () => {
