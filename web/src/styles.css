@@ -446,7 +446,7 @@ pre.out { color: var(--text); }
 .code-block button:active { background: var(--active); }
 .md pre { margin: 0; padding: 34px 10px 10px; overflow-x: auto; font-size: 13px; line-height: 1.65; white-space: pre; }
 .md code { font-size: .86em; text-autospace: no-autospace; }
-.md pre code { font-size: inherit; color: var(--ink); }
+.md pre code { font-size: inherit; color: var(--ink); background: transparent; }
 .md .hljs-keyword, .md .hljs-attribute { color: var(--seal); }
 .md .hljs-number, .md .hljs-string, .md .hljs-selector-class { color: var(--blue); }
 .md .hljs-title, .md .hljs-title.function_ { color: var(--accent); }
